@@ -41,6 +41,7 @@ additive; see [`DESIGN.md`](DESIGN.md#features) for what each one pulls in.
 | RSA algorithms (RS256, PS256), verification only ([ADR 0001](adr/0001-rsa-verification-only.md)) |   ✅   | `rsa`         | [RFC 7518 §3.3, §3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) | [#7](https://github.com/impierce/identity-kit/issues/7) |
 | ML-DSA-44, ML-DSA-65, ML-DSA-87 verification: pure ML-DSA, empty context string |   ✅   | `ml-dsa`      | [RFC 9964 §5][rfc9964], [FIPS 204][fips204]                           |                                                         |
 | `AKP` keys: `pub`, `priv` (32-byte seed, redacted like `d`), thumbprint over `alg`, `kty`, `pub`, `Jwk::from_ml_dsa_public` |   ✅   |               | [RFC 9964 §3, §4, §6][rfc9964]                                        |                                                         |
+| `Jwk::from_spki_der` with `KeyType::Akp`: ML-DSA keys returned by KMS backends, parameter set from the algorithm OID |   ✅   | `ml-dsa`      | [RFC 9881 §2, §4][rfc9881]                                            |                                                         |
 | `ml_dsa_external_mu`: the μ a remote signer (AWS KMS `EXTERNAL_MU`, an HSM) signs in place of a long signing input |   ✅   | `ml-dsa`      | [FIPS 204 Algorithm 2][fips204], [RFC 9964 §5][rfc9964]               |                                                         |
 | `JwtClaims` and `OneOrMany` moved down from `vc` ([ADR 0006](adr/0006-extension-points-identity-and-key-reference.md)) |   ✅   |               | [RFC 7519][rfc7519]                                                   | [#54](https://github.com/impierce/identity-kit/issues/54) |
 | `CompactJwe`: decode, encrypt and decrypt in the compact serialization with `ECDH-ES` on P-256 (Concat KDF) and `A128GCM`/`A256GCM`, for encrypted responses ([ADR 0009](adr/0009-jwe-for-encrypted-responses.md)) |   ✅   | `jwe`         | [RFC 7516][rfc7516], [RFC 7518 §4.6, §5.3][rfc7518], [OID4VP §8.3][oid4vp], [HAIP §5][haip] | [#183](https://github.com/impierce/identity-kit/issues/183) |
@@ -211,6 +212,7 @@ Decided in [`DESIGN.md`](DESIGN.md#principles); each would need an ADR to revisi
 | [RFC 9901: SD-JWT][rfc9901]                  | IETF        | `sd_jwt_vc`                               |
 | [RFC 9964: ML-DSA in JOSE][rfc9964]          | IETF        | `jose` (`ml-dsa`), `keys`                 |
 | [FIPS 204: ML-DSA][fips204]                  | NIST        | `jose` (`ml-dsa`), `keys`                 |
+| [RFC 9881: ML-DSA in X.509][rfc9881]         | IETF        | `jose` (`ml-dsa`)                         |
 | [OpenID4VP 1.0][oid4vp]                      | OpenID Foundation | `vc` (`ClaimPath`), `jose` (`jwe`), `resolver` (`X509Certificate`, `x509`) |
 | [SD-JWT VC][sd-jwt-vc]                       | IETF draft  | `sd_jwt_vc`                               |
 | [Token Status List][status-list] (draft 21)  | IETF draft  | `status_list`                             |
@@ -243,6 +245,7 @@ Decided in [`DESIGN.md`](DESIGN.md#principles); each would need an ADR to revisi
 [rfc9901]: https://www.rfc-editor.org/rfc/rfc9901
 [rfc9964]: https://www.rfc-editor.org/rfc/rfc9964
 [fips204]: https://csrc.nist.gov/pubs/fips/204/final
+[rfc9881]: https://www.rfc-editor.org/rfc/rfc9881
 [sd-jwt-vc]: https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/
 [haip]: https://openid.net/specs/openid4vc-high-assurance-interoperability-profile-1_0.html
 [status-list]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21

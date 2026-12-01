@@ -90,9 +90,11 @@ ML-DSA keys are `AKP` JWKs (RFC 9964): `alg` names the parameter set, `pub` is t
 `priv` the 32-byte seed, from which the software backends derive the key and check `pub` when it
 is loaded. Their signatures are hedged, FIPS 204's default: fresh randomness on every signature,
 even in a seeded `InMemoryKeyStore`, so the same input gives a different signature each time.
-`Pkcs11KeyStore` does not offer ML-DSA. A remote backend whose signer caps the message size (AWS
-KMS signs at most 4096 bytes) signs the external μ of the signing input instead, which
-`jose::ml_dsa_external_mu` computes; the `KeyStore` trait does not change for it.
+`Pkcs11KeyStore` does not offer ML-DSA. A remote backend builds the JWK of its key with
+`Jwk::from_spki_der(KeyType::Akp, ..)` from the `SubjectPublicKeyInfo` its vault returns (AWS KMS
+`GetPublicKey`), which reads the parameter set from the RFC 9881 algorithm OID. If its signer caps
+the message size (AWS KMS signs at most 4096 bytes), it signs the external μ of the signing input
+instead, which `jose::ml_dsa_external_mu` computes; the `KeyStore` trait does not change for it.
 
 ## `InMemoryKeyStore` (feature `in-memory`)
 

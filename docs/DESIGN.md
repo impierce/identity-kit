@@ -77,7 +77,7 @@ All additive. CI runs `cargo hack --each-feature` and the no-default-features bu
 | `local-network` | off  | Development and tests only: `ReqwestClient::builder` opt-ins for loopback and private addresses (implies `reqwest`) |
 | `secp256k1`          | on      | `k256`                                                        |
 | `rsa`                | off     | `rsa`                                                         |
-| `ml-dsa`             | on      | `ml-dsa`, `shake`; ML-DSA-44/65/87 and `AKP` keys (RFC 9964), signing in the software stores |
+| `ml-dsa`             | on      | `ml-dsa`, `shake`, `spki`; ML-DSA-44/65/87 and `AKP` keys (RFC 9964) and their `SubjectPublicKeyInfo` (RFC 9881), signing in the software stores |
 | `in-memory`          | off     | test and development key store                                |
 | `software`           | on      | `zeroize`; JWK-file key store                                 |
 | `pkcs11`             | off     | `cryptoki`; `tokio` (`rt`) for the blocking pool; PKCS#11 key store |
@@ -189,8 +189,9 @@ pub enum OneOrMany<T> { One(T), Many(Vec<T>) }  // `aud`; DID Core `controller` 
 the JWS raw `r || s` form at the trait boundary.
 
 ML-DSA (RFC 9964) is pure ML-DSA with the empty context string, never HashML-DSA. Its key is an
-`AKP` JWK: `alg` names the parameter set, `pub` the public key, `priv` the 32-byte seed. A remote
-signer that caps the message size signs the external μ of the signing input; the `KeyStore` trait
+`AKP` JWK: `alg` names the parameter set, `pub` the public key, `priv` the 32-byte seed.
+`from_spki_der(KeyType::Akp, ..)` reads a KMS key's `SubjectPublicKeyInfo` and takes the parameter
+set from its RFC 9881 algorithm OID. A remote signer that caps the message size signs the external μ of the signing input; the `KeyStore` trait
 stays as it is, and a remote store calls `ml_dsa_external_mu` inside its own `sign`. `did:key` and
 `did:jwk` refuse `AKP` keys as too long; `did:web` carries them (ADR 0012).
 
