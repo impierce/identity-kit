@@ -47,11 +47,18 @@ impl ParameterSet {
     /// (RFC 9881 §2).
     #[cfg(feature = "ml-dsa")]
     fn oid(self) -> spki::ObjectIdentifier {
-        spki::ObjectIdentifier::new_unwrap(match self {
-            Self::MlDsa44 => "2.16.840.1.101.3.4.3.17",
-            Self::MlDsa65 => "2.16.840.1.101.3.4.3.18",
-            Self::MlDsa87 => "2.16.840.1.101.3.4.3.19",
-        })
+        // Constants, so a malformed OID fails the build instead of panicking at run time.
+        const ML_DSA_44: spki::ObjectIdentifier =
+            spki::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.17");
+        const ML_DSA_65: spki::ObjectIdentifier =
+            spki::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18");
+        const ML_DSA_87: spki::ObjectIdentifier =
+            spki::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
+        match self {
+            Self::MlDsa44 => ML_DSA_44,
+            Self::MlDsa65 => ML_DSA_65,
+            Self::MlDsa87 => ML_DSA_87,
+        }
     }
 
     /// The length of an encoded signature (`sigEncode`, FIPS 204 Table 2).
