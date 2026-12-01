@@ -1,4 +1,5 @@
-//! Specification vectors for `Jwk` (RFC 7517, RFC 7518, RFC 7638, RFC 8037, RFC 8410, RFC 5480).
+//! Specification vectors for `Jwk` (RFC 7517, RFC 7518, RFC 7638, RFC 8037, RFC 8410, RFC 5480,
+//! RFC 9964, RFC 9881).
 #![expect(
     clippy::cast_possible_truncation,
     reason = "DER lengths here are below 0x10000, and the test modulus bytes wrap on purpose"
@@ -38,6 +39,16 @@ const RFC7515_A3_Y: &str = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0";
 
 /// RFC 8410 §10.1: an Ed25519 `SubjectPublicKeyInfo`, PEM body.
 const RFC8410_ED25519_SPKI: &str = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+
+/// RFC 9881 Appendix C.2: ML-DSA `SubjectPublicKeyInfo`s as PEM, and the `AKP` JWK of the
+/// ML-DSA-44 key (`tests/rfc9881/README.md`).
+const RFC9881_ML_DSA_44_SPKI: &str = include_str!("rfc9881/ml_dsa_44.pem");
+#[cfg(feature = "ml-dsa")]
+const RFC9881_ML_DSA_65_SPKI: &str = include_str!("rfc9881/ml_dsa_65.pem");
+#[cfg(feature = "ml-dsa")]
+const RFC9881_ML_DSA_87_SPKI: &str = include_str!("rfc9881/ml_dsa_87.pem");
+#[cfg(feature = "ml-dsa")]
+const RFC9881_ML_DSA_44_JWK: &str = include_str!("rfc9881/ml_dsa_44_jwk.json");
 
 fn rfc7638_rsa() -> Jwk {
     serde_json::from_value(json!({
@@ -963,15 +974,157 @@ fn akp_debug_hides_priv() {
     assert!(!debug.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
 }
 
+/// The DER of a PEM document (RFC 7468).
+fn pem_der(pem: &str) -> Vec<u8> {
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    STANDARD.decode(body).unwrap()
+}
+
+#[cfg(feature = "ml-dsa")]
 #[test]
-fn akp_spki_is_not_parsed() {
-    let result = Jwk::from_spki_der(KeyType::Akp, &[]);
+fn rfc9881_ml_dsa_44_spki_becomes_an_akp_jwk() {
+    let der = pem_der(RFC9881_ML_DSA_44_SPKI);
+
+    let jwk = Jwk::from_spki_der(KeyType::Akp, &der).unwrap();
+
+    assert_eq!(
+        serde_json::to_value(&jwk).unwrap(),
+        serde_json::from_str::<Value>(RFC9881_ML_DSA_44_JWK).unwrap()
+    );
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn ml_dsa_spki_parameter_set_comes_from_its_oid() {
+    let spkis = [
+        RFC9881_ML_DSA_44_SPKI,
+        RFC9881_ML_DSA_65_SPKI,
+        RFC9881_ML_DSA_87_SPKI,
+    ];
+
+    let algs = spkis.map(|pem| {
+        let jwk = Jwk::from_spki_der(KeyType::Akp, &pem_der(pem)).unwrap();
+        jwk.alg().unwrap().to_owned()
+    });
+
+    assert_eq!(algs, ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]);
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn spki_with_an_unknown_oid_is_refused_as_akp() {
+    let der = STANDARD.decode(RFC8410_ED25519_SPKI).unwrap();
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &der);
 
     assert_eq!(
         result,
-        Err(JwkError::UnsupportedKeyType {
-            kty: "AKP".to_owned(),
-            crv: None,
+        Err(JwkError::InvalidKey {
+            key: "AKP",
+            reason: "algorithm 1.3.101.112 is not ML-DSA-44, ML-DSA-65 or ML-DSA-87".to_owned(),
+        })
+    );
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn ml_dsa_spki_with_parameters_is_refused() {
+    let der = pem_der(RFC9881_ML_DSA_44_SPKI);
+    // The ML-DSA-44 algorithm identifier with a NULL parameter, then the key's BIT STRING, which
+    // starts after the 4-octet SEQUENCE header and the 13-octet algorithm identifier.
+    let algorithm = hex("300d06096086480165030403110500");
+    let with_parameters = der_tlv(0x30, &[algorithm, der[17..].to_vec()].concat());
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &with_parameters);
+
+    assert_eq!(
+        result,
+        Err(JwkError::InvalidKey {
+            key: "AKP",
+            reason: "the ML-DSA-44 algorithm identifier has parameters; RFC 9881 §2 requires them \
+                     absent"
+                .to_owned(),
+        })
+    );
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn ml_dsa_spki_of_the_wrong_length_is_refused() {
+    let mut der = pem_der(RFC9881_ML_DSA_44_SPKI);
+    // The last octet of the OID: `.17` (ML-DSA-44) becomes `.18` (ML-DSA-65).
+    der[16] = 0x12;
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &der);
+
+    assert_eq!(
+        result,
+        Err(JwkError::InvalidKeyLength {
+            key: "ML-DSA-65",
+            expected: 1952,
+            actual: 1312,
+        })
+    );
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn malformed_ml_dsa_spki_is_refused() {
+    let der = pem_der(RFC9881_ML_DSA_44_SPKI);
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &der[..der.len() - 1]);
+
+    assert!(matches!(
+        result,
+        Err(JwkError::InvalidKey { key: "AKP", .. })
+    ));
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn ml_dsa_spki_of_a_partial_octet_is_refused() {
+    let mut der = pem_der(RFC9881_ML_DSA_44_SPKI);
+    // The BIT STRING's count of unused bits in its last octet.
+    der[21] = 0x01;
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &der);
+
+    assert_eq!(
+        result,
+        Err(JwkError::InvalidKey {
+            key: "AKP",
+            reason: "the public key is not a whole number of octets".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn ml_dsa_spki_as_another_key_type_is_refused() {
+    let der = pem_der(RFC9881_ML_DSA_44_SPKI);
+
+    let result = Jwk::from_spki_der(KeyType::P256, &der);
+
+    assert!(matches!(
+        result,
+        Err(JwkError::InvalidKey { key: "P-256", .. })
+    ));
+}
+
+#[cfg(not(feature = "ml-dsa"))]
+#[test]
+fn ml_dsa_spki_without_the_feature_is_disabled() {
+    let der = pem_der(RFC9881_ML_DSA_44_SPKI);
+
+    let result = Jwk::from_spki_der(KeyType::Akp, &der);
+
+    assert_eq!(
+        result,
+        Err(JwkError::FeatureDisabled {
+            key: "ML-DSA",
+            feature: "ml-dsa",
         })
     );
 }

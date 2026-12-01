@@ -389,15 +389,21 @@ impl Jwk {
     /// which KMS and HSM backends return public keys.
     ///
     /// `hint` is what the caller expects and selects the parser; a key of another type is an
-    /// error, as is an RSA modulus of another size than the hint names.
+    /// error, as is an RSA modulus of another size than the hint names. For [`KeyType::Akp`] the
+    /// ML-DSA parameter set, and so the key's `alg`, is read from the algorithm OID of RFC 9881
+    /// §2 (`2.16.840.1.101.3.4.3.17`, `.18`, `.19`), never chosen by the caller; the algorithm
+    /// identifier must have no parameters.
     ///
     /// # Errors
     ///
-    /// - [`JwkError::InvalidKey`] when `der` does not decode as a key of the hinted type.
+    /// - [`JwkError::InvalidKey`] when `der` does not decode as a key of the hinted type: for
+    ///   [`KeyType::Akp`], an algorithm OID that is not ML-DSA-44, ML-DSA-65 or ML-DSA-87, or an
+    ///   algorithm identifier with parameters.
+    /// - [`JwkError::InvalidKeyLength`] when an ML-DSA public key is not 1312, 1952 or 2592 bytes
+    ///   as its parameter set requires.
     /// - [`JwkError::KeyMismatch`] when it decodes but has another size than hinted.
-    /// - [`JwkError::FeatureDisabled`] when the hinted type is compiled out.
-    /// - [`JwkError::UnsupportedKeyType`] for [`KeyType::Akp`]: this crate does not parse
-    ///   ML-DSA `SubjectPublicKeyInfo`s; build the key with [`Jwk::from_ml_dsa_public`].
+    /// - [`JwkError::FeatureDisabled`] when the hinted type is compiled out (`ml-dsa` for
+    ///   [`KeyType::Akp`]).
     pub fn from_spki_der(hint: KeyType, der: &[u8]) -> Result<Self, JwkError> {
         match hint {
             KeyType::Ed25519 => {
@@ -463,9 +469,15 @@ impl Jwk {
                 key: "RSA",
                 feature: "rsa",
             }),
-            KeyType::Akp => Err(JwkError::UnsupportedKeyType {
-                kty: "AKP".to_owned(),
-                crv: None,
+            #[cfg(feature = "ml-dsa")]
+            KeyType::Akp => {
+                let (set, public) = super::ml_dsa::spki_public_key(der)?;
+                Self::from_ml_dsa_public(set.alg(), public)
+            }
+            #[cfg(not(feature = "ml-dsa"))]
+            KeyType::Akp => Err(JwkError::FeatureDisabled {
+                key: "ML-DSA",
+                feature: "ml-dsa",
             }),
         }
     }

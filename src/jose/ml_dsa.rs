@@ -1,6 +1,7 @@
 //! ML-DSA (FIPS 204) as RFC 9964 brings it to JOSE: the parameter sets, verification, the
-//! external μ of remote signers and the signing key of the software key stores. The only module
-//! that names the `ml-dsa` crate.
+//! external μ of remote signers, the public key of a `SubjectPublicKeyInfo` (RFC 9881) and the
+//! signing key of the software key stores. The only module that names the `ml-dsa` and `spki`
+//! crates.
 
 #[cfg(feature = "ml-dsa")]
 use super::VerificationError;
@@ -42,6 +43,17 @@ impl ParameterSet {
         }
     }
 
+    /// The algorithm identifier of a `SubjectPublicKeyInfo` with a key of this parameter set
+    /// (RFC 9881 §2).
+    #[cfg(feature = "ml-dsa")]
+    fn oid(self) -> spki::ObjectIdentifier {
+        spki::ObjectIdentifier::new_unwrap(match self {
+            Self::MlDsa44 => "2.16.840.1.101.3.4.3.17",
+            Self::MlDsa65 => "2.16.840.1.101.3.4.3.18",
+            Self::MlDsa87 => "2.16.840.1.101.3.4.3.19",
+        })
+    }
+
     /// The length of an encoded signature (`sigEncode`, FIPS 204 Table 2).
     #[cfg(feature = "ml-dsa")]
     fn signature_len(self) -> usize {
@@ -51,6 +63,41 @@ impl ParameterSet {
             Self::MlDsa87 => 4627,
         }
     }
+}
+
+/// The parameter set and the encoded public key of a DER `SubjectPublicKeyInfo` (RFC 9881 §4).
+/// The parameter set is the one the algorithm OID names (RFC 9881 §2), whose parameters must be
+/// absent; the length of the public key is left to the caller.
+#[cfg(feature = "ml-dsa")]
+pub(crate) fn spki_public_key(der: &[u8]) -> Result<(ParameterSet, &[u8]), JwkError> {
+    use spki::der::Decode as _;
+    let invalid = |reason: String| JwkError::InvalidKey { key: "AKP", reason };
+    let key_info =
+        spki::SubjectPublicKeyInfoRef::from_der(der).map_err(|error| invalid(error.to_string()))?;
+    let algorithm = key_info.algorithm;
+    let Some(set) = [
+        ParameterSet::MlDsa44,
+        ParameterSet::MlDsa65,
+        ParameterSet::MlDsa87,
+    ]
+    .into_iter()
+    .find(|set| set.oid() == algorithm.oid) else {
+        return Err(invalid(format!(
+            "algorithm {} is not ML-DSA-44, ML-DSA-65 or ML-DSA-87",
+            algorithm.oid
+        )));
+    };
+    if algorithm.parameters.is_some() {
+        return Err(invalid(format!(
+            "the {} algorithm identifier has parameters; RFC 9881 §2 requires them absent",
+            set.alg()
+        )));
+    }
+    let public = key_info
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| invalid("the public key is not a whole number of octets".to_owned()))?;
+    Ok((set, public))
 }
 
 /// The external μ of `message` for the ML-DSA public key `key`: the 64-byte digest that FIPS 204

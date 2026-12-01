@@ -1335,6 +1335,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "shake",
+ "spki 0.8.1",
  "tempfile",
  "thiserror",
  "time",

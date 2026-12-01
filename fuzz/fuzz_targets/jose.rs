@@ -135,6 +135,7 @@ fuzz_target!(|data: &[u8]| {
         KeyType::P256,
         KeyType::Secp256k1,
         KeyType::Rsa2048,
+        KeyType::Akp,
     ] {
         if let Ok(jwk) = Jwk::from_spki_der(key_type, rest) {
             exercise_jwk(&jwk);
