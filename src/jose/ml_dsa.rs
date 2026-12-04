@@ -199,54 +199,54 @@ fn verify_as<P: ml_dsa::MlDsaParams>(public: &[u8], message: &[u8], signature: &
 /// `priv`, the public key it derives and the expanded key that signs. Zeroized on drop.
 #[cfg(all(feature = "ml-dsa", any(feature = "in-memory", feature = "software")))]
 pub(crate) struct SigningKey {
-    seed: zeroize::Zeroizing<[u8; 32]>,
     public: Vec<u8>,
-    expanded: ExpandedKey,
+    key: Key,
 }
 
-/// The expanded key of one parameter set, boxed: an ML-DSA-87 key is tens of kilobytes.
+/// The key of one parameter set. `ml_dsa::SigningKey` keeps its seed and expanded key on the
+/// heap and zeroizes both on drop; boxed, since its public part is tens of kilobytes too.
 #[cfg(all(feature = "ml-dsa", any(feature = "in-memory", feature = "software")))]
-enum ExpandedKey {
-    MlDsa44(Box<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>>),
-    MlDsa65(Box<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>>),
-    MlDsa87(Box<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa87>>),
+enum Key {
+    MlDsa44(Box<ml_dsa::SigningKey<ml_dsa::MlDsa44>>),
+    MlDsa65(Box<ml_dsa::SigningKey<ml_dsa::MlDsa65>>),
+    MlDsa87(Box<ml_dsa::SigningKey<ml_dsa::MlDsa87>>),
 }
 
 #[cfg(all(feature = "ml-dsa", any(feature = "in-memory", feature = "software")))]
 impl SigningKey {
     /// The key of `set` that `seed` derives (`ML-DSA.KeyGen_internal`, FIPS 204 Algorithm 6).
     pub(crate) fn from_seed(set: ParameterSet, seed: &[u8; 32]) -> Self {
-        let (expanded, public) = match set {
+        let (key, public) = match set {
             ParameterSet::MlDsa44 => {
-                let (key, public) = expand::<ml_dsa::MlDsa44>(seed);
-                (ExpandedKey::MlDsa44(key), public)
+                let (key, public) = derive::<ml_dsa::MlDsa44>(seed);
+                (Key::MlDsa44(key), public)
             }
             ParameterSet::MlDsa65 => {
-                let (key, public) = expand::<ml_dsa::MlDsa65>(seed);
-                (ExpandedKey::MlDsa65(key), public)
+                let (key, public) = derive::<ml_dsa::MlDsa65>(seed);
+                (Key::MlDsa65(key), public)
             }
             ParameterSet::MlDsa87 => {
-                let (key, public) = expand::<ml_dsa::MlDsa87>(seed);
-                (ExpandedKey::MlDsa87(key), public)
+                let (key, public) = derive::<ml_dsa::MlDsa87>(seed);
+                (Key::MlDsa87(key), public)
             }
         };
-        Self {
-            seed: zeroize::Zeroizing::new(*seed),
-            public,
-            expanded,
-        }
+        Self { public, key }
     }
 
     pub(crate) fn parameter_set(&self) -> ParameterSet {
-        match self.expanded {
-            ExpandedKey::MlDsa44(_) => ParameterSet::MlDsa44,
-            ExpandedKey::MlDsa65(_) => ParameterSet::MlDsa65,
-            ExpandedKey::MlDsa87(_) => ParameterSet::MlDsa87,
+        match self.key {
+            Key::MlDsa44(_) => ParameterSet::MlDsa44,
+            Key::MlDsa65(_) => ParameterSet::MlDsa65,
+            Key::MlDsa87(_) => ParameterSet::MlDsa87,
         }
     }
 
     pub(crate) fn seed(&self) -> &[u8; 32] {
-        &self.seed
+        match &self.key {
+            Key::MlDsa44(key) => key.as_seed().as_ref(),
+            Key::MlDsa65(key) => key.as_seed().as_ref(),
+            Key::MlDsa87(key) => key.as_seed().as_ref(),
+        }
     }
 
     /// The encoded public key (`pkEncode`).
@@ -262,16 +262,21 @@ impl SigningKey {
     /// When the operating system's random number generator fails.
     pub(crate) fn sign(&self, message: &[u8]) -> Result<Vec<u8>, ml_dsa::Error> {
         let mut random = getrandom::SysRng;
-        Ok(match &self.expanded {
-            ExpandedKey::MlDsa44(key) => key
+        // `ml_dsa::SigningKey` itself signs deterministically only; hedged signing is its
+        // expanded key's.
+        Ok(match &self.key {
+            Key::MlDsa44(key) => key
+                .expanded_key()
                 .sign_randomized(message, &[], &mut random)?
                 .encode()
                 .to_vec(),
-            ExpandedKey::MlDsa65(key) => key
+            Key::MlDsa65(key) => key
+                .expanded_key()
                 .sign_randomized(message, &[], &mut random)?
                 .encode()
                 .to_vec(),
-            ExpandedKey::MlDsa87(key) => key
+            Key::MlDsa87(key) => key
+                .expanded_key()
                 .sign_randomized(message, &[], &mut random)?
                 .encode()
                 .to_vec(),
@@ -279,12 +284,12 @@ impl SigningKey {
     }
 }
 
-/// The expanded key of `seed` and its encoded public key.
+/// The key `seed` derives and its encoded public key. The seed is borrowed as ml-dsa's `Seed`,
+/// so this crate makes no copy of it or of the expanded key; ml-dsa 0.1's key generation still
+/// leaves its own intermediates on the stack.
 #[cfg(all(feature = "ml-dsa", any(feature = "in-memory", feature = "software")))]
-fn expand<P: ml_dsa::MlDsaParams>(
-    seed: &[u8; 32],
-) -> (Box<ml_dsa::ExpandedSigningKey<P>>, Vec<u8>) {
-    let key = Box::new(ml_dsa::ExpandedSigningKey::<P>::from_seed(&(*seed).into()));
-    let public = key.verifying_key().encode().to_vec();
+fn derive<P: ml_dsa::MlDsaParams>(seed: &[u8; 32]) -> (Box<ml_dsa::SigningKey<P>>, Vec<u8>) {
+    let key = Box::new(ml_dsa::SigningKey::<P>::from_seed(seed.into()));
+    let public = key.expanded_key().verifying_key().encode().to_vec();
     (key, public)
 }
