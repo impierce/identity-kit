@@ -1,6 +1,8 @@
 # ADR 0001: RSA is verification-only, and RUSTSEC-2023-0071 is accepted
 
-- Status: accepted
+- Status: accepted; §2 and §3 resolved by `rsa` 0.10.0 (#204), which patches RUSTSEC-2023-0071, so
+  the advisory is no longer ignored. §1 stands: RSA signing in this crate would need its own
+  decision.
 - Date: 2026-10-17
 
 ## Context
