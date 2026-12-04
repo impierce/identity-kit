@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/impierce/identity-kit/compare/v0.6.0...v0.7.0) - 2026-12-04
+
+### Added
+
+- *(jose)* add ML-DSA-44/65/87 and `AKP` keys (RFC 9964) ([#200](https://github.com/impierce/identity-kit/pull/200))
+- *(vc)* [**breaking**] move timestamps from `chrono` to `time` ([#190](https://github.com/impierce/identity-kit/pull/190))
+
+### Dependencies
+
+- *(deps)* bump `curve25519-dalek` to 5.1.0 ([#205](https://github.com/impierce/identity-kit/pull/205))
+- *(deps)* [**breaking**] bump `jsonwebtoken` to 12, `rsa` to 0.10 ([#204](https://github.com/impierce/identity-kit/pull/204))
+- *(deps)* bump the cargo group across 1 directory with 4 updates ([#202](https://github.com/impierce/identity-kit/pull/202))
+
+### Documentation
+
+- add OpenSSF Best Practices badge ([#159](https://github.com/impierce/identity-kit/pull/159))
+
 ## [0.6.0](https://github.com/impierce/identity-kit/compare/v0.5.1...v0.6.0) - 2026-11-19
 
 ### Added
