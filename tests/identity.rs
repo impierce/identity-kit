@@ -812,17 +812,22 @@ async fn capabilities_reflect_bindings_and_generation() {
     );
 
     // With generation on: the binding first, then every producer method and the thumbprint
-    // with every algorithm the store generates.
+    // with every classic algorithm the store generates. ML-DSA is the thumbprint's only, see
+    // `generation_offers_ml_dsa_only_with_the_thumbprint`.
     let identity = identity.generate_missing(true);
     let capabilities = identity.capabilities();
     assert_eq!(capabilities[0], (did_kind("did:jwk"), JwsAlgorithm::ES256));
-    let algorithms = store.capabilities().algorithms;
+    let (ml_dsa, classic): (Vec<JwsAlgorithm>, Vec<JwsAlgorithm>) = store
+        .capabilities()
+        .algorithms
+        .into_iter()
+        .partition(|alg| KeyType::for_algorithm(*alg) == Some(KeyType::Akp));
     for kind in [
         did_kind("did:key"),
         did_kind("did:jwk"),
         IdentityKind::JwkThumbprint,
     ] {
-        for &alg in &algorithms {
+        for &alg in &classic {
             let count = capabilities
                 .iter()
                 .filter(|pair| **pair == (kind.clone(), alg))
@@ -830,7 +835,53 @@ async fn capabilities_reflect_bindings_and_generation() {
             assert_eq!(count, 1, "{kind} {alg}");
         }
     }
-    assert_eq!(capabilities.len(), 3 * algorithms.len());
+    assert_eq!(capabilities.len(), 3 * classic.len() + ml_dsa.len());
+}
+
+/// `did:key` and `did:jwk` refuse `AKP` keys (ADR 0012), so generation offers ML-DSA only with
+/// the thumbprint.
+#[cfg(feature = "ml-dsa")]
+#[tokio::test]
+async fn generation_offers_ml_dsa_only_with_the_thumbprint() {
+    let (identity, _) = identity();
+    let identity = identity.generate_missing(true);
+
+    let ml_dsa: Vec<(IdentityKind, JwsAlgorithm)> = identity
+        .capabilities()
+        .into_iter()
+        .filter(|(_, alg)| KeyType::for_algorithm(*alg) == Some(KeyType::Akp))
+        .collect();
+
+    assert_eq!(
+        ml_dsa,
+        [
+            (IdentityKind::JwkThumbprint, JwsAlgorithm::MlDsa44),
+            (IdentityKind::JwkThumbprint, JwsAlgorithm::MlDsa65),
+            (IdentityKind::JwkThumbprint, JwsAlgorithm::MlDsa87),
+        ]
+    );
+}
+
+/// A pair the producer's key type refuses fails before a key is generated for it.
+#[cfg(feature = "ml-dsa")]
+#[tokio::test]
+async fn generation_refuses_a_key_type_the_producer_refuses_without_generating() {
+    let (identity, store) = identity();
+    let identity = identity.generate_missing(true);
+
+    let err = identity
+        .identifier(&did_kind("did:key"), JwsAlgorithm::MlDsa44)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            IdentityError::UnsupportedAlgorithm(JwsAlgorithm::MlDsa44)
+        ),
+        "{err:?}"
+    );
+    assert!(store.key_ids().is_empty());
 }
 
 #[tokio::test]

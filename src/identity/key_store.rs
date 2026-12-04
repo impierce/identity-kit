@@ -254,6 +254,17 @@ impl KeyStoreIdentity {
         })
     }
 
+    /// Whether `kind` can take a key of `key_type`: a thumbprint takes any, a DID kind what its
+    /// registered producer doesn't always refuse.
+    fn accepts(&self, kind: &IdentityKind, key_type: KeyType) -> bool {
+        match kind {
+            IdentityKind::Did(method) => self
+                .producer(method)
+                .is_some_and(|producer| producer.capabilities().accepts(key_type)),
+            IdentityKind::JwkThumbprint => true,
+        }
+    }
+
     /// The registered producer for the method of `method`.
     fn producer(&self, method: &DidMethod) -> Option<&Arc<dyn DidProducer<Params = ()>>> {
         self.producers
@@ -283,9 +294,14 @@ impl KeyStoreIdentity {
             return Err(IdentityError::UnsupportedKind(kind.clone()));
         }
         let capabilities = self.store.capabilities();
-        let Some(key_type) = key_type_for(alg).filter(|_| capabilities.supports(alg)) else {
+        let Some(key_type) = KeyType::for_algorithm(alg).filter(|_| capabilities.supports(alg))
+        else {
             return Err(IdentityError::UnsupportedAlgorithm(alg));
         };
+        // Refused before generating, so no key is made only to be discarded.
+        if !self.accepts(kind, key_type) {
+            return Err(IdentityError::UnsupportedAlgorithm(alg));
+        }
         if !capabilities.can_generate {
             return Err(KeyStoreError::Unsupported("generate").into());
         }
@@ -348,18 +364,6 @@ impl KeyStoreIdentity {
     }
 }
 
-/// The key type generated for `alg`: `None` for ES384, which no [`KeyType`] of this crate is,
-/// and the 2048-bit key for the RSA algorithms.
-fn key_type_for(alg: JwsAlgorithm) -> Option<KeyType> {
-    match alg {
-        JwsAlgorithm::EdDSA => Some(KeyType::Ed25519),
-        JwsAlgorithm::ES256 => Some(KeyType::P256),
-        JwsAlgorithm::ES256K => Some(KeyType::Secp256k1),
-        JwsAlgorithm::RS256 | JwsAlgorithm::PS256 => Some(KeyType::Rsa2048),
-        JwsAlgorithm::ES384 => None,
-    }
-}
-
 impl fmt::Debug for KeyStoreIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let producers: Vec<&str> = self
@@ -379,8 +383,11 @@ impl fmt::Debug for KeyStoreIdentity {
 impl Identity for KeyStoreIdentity {
     /// The bound pairs, then, when key generation is on and the store can generate, every pair
     /// of a registered producer's method or the thumbprint with an algorithm the store
-    /// generates keys for. A generated pair can still fail when the producer refuses the key
-    /// type.
+    /// generates keys for, leaving out the [key types the producer always refuses]: no ML-DSA
+    /// with `did:key` or `did:jwk`. A generated pair can still fail when the producer refuses
+    /// the particular key.
+    ///
+    /// [key types the producer always refuses]: crate::resolver::MethodCapabilities::refused_key_types
     fn capabilities(&self) -> Vec<(IdentityKind, JwsAlgorithm)> {
         let mut pairs: Vec<(IdentityKind, JwsAlgorithm)> = self
             .read()
@@ -397,7 +404,10 @@ impl Identity for KeyStoreIdentity {
                 .chain([IdentityKind::JwkThumbprint]);
             for kind in kinds {
                 for &alg in &capabilities.algorithms {
-                    if key_type_for(alg).is_some() && !pairs.contains(&(kind.clone(), alg)) {
+                    if KeyType::for_algorithm(alg)
+                        .is_some_and(|key_type| self.accepts(&kind, key_type))
+                        && !pairs.contains(&(kind.clone(), alg))
+                    {
                         pairs.push((kind.clone(), alg));
                     }
                 }

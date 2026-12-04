@@ -26,7 +26,7 @@ use crate::did::{
     ResolutionError, ResolutionErrorKind, ResolutionOptions, ResolutionResult,
     VerificationMaterial, VerificationMethod, VerificationRelationship,
 };
-use crate::jose::Jwk;
+use crate::jose::{Jwk, KeyType};
 use crate::resolver::{DidProducer, DidResolver, Hosting, MethodCapabilities, ProduceError};
 
 use super::check_accept;
@@ -84,8 +84,9 @@ impl DidJwk {
     /// # Errors
     ///
     /// - [`DidError::TooLong`] when the encoded key exceeds [`MAX_DID_LEN`](Self::MAX_DID_LEN)
-    ///   bytes, as a JWK carrying an `x5c` chain or large extension members may; base64url is
-    ///   otherwise valid DID syntax.
+    ///   bytes, as a JWK carrying an `x5c` chain or large extension members may, and as every
+    ///   `AKP` (ML-DSA) key does (`docs/adr/0012-ml-dsa-not-in-did-key-and-did-jwk.md`);
+    ///   base64url is otherwise valid DID syntax.
     /// - [`DidError::UnsupportedNumber`] when an extension member holds a number with no finite
     ///   double value, which only `serde_json`'s `arbitrary_precision` feature keeps.
     ///
@@ -219,11 +220,13 @@ impl DidProducer for DidJwk {
         Self::METHOD
     }
 
-    /// Embedded, one key, never updated, verification method `#0`.
+    /// Embedded, one key, never updated, verification method `#0`; refuses `AKP` keys, whose DID
+    /// would be too long (ADR 0012).
     fn capabilities(&self) -> MethodCapabilities {
         MethodCapabilities::new(Hosting::Embedded)
             .with_single_key(true)
             .with_fixed_fragment(Self::FRAGMENT)
+            .with_refused_key_types(&[KeyType::Akp])
     }
 
     /// The document [`DidJwk::did`] of the one key in `keys` resolves to, which holds the key in

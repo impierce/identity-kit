@@ -165,7 +165,8 @@ pub enum IdentityError {
     #[error("no identifier of kind {0}")]
     UnsupportedKind(IdentityKind),
     /// The identity has an identifier of the kind, but no key for this algorithm, or the key
-    /// store cannot sign with it.
+    /// store cannot sign with it, or the kind's DID method always refuses its key type (ML-DSA
+    /// with `did:key` or `did:jwk`).
     #[error("no key for algorithm {0}")]
     UnsupportedAlgorithm(JwsAlgorithm),
     /// The document a producer made for the key has no verification method to name in `kid`.
