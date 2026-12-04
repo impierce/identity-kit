@@ -120,9 +120,9 @@ pub(crate) fn spki_public_key(der: &[u8]) -> Result<(ParameterSet, &[u8]), JwkEr
 /// # Errors
 ///
 /// - [`JwkError::UnexpectedKeyType`] when `key` is not an `AKP` key;
-/// - [`JwkError::MissingMember`] or [`JwkError::InvalidBase64Url`] for a missing or broken `alg`
-///   or `pub`;
+/// - [`JwkError::MissingMember`] when `alg` or `pub` is missing;
 /// - [`JwkError::InvalidKey`] when its `alg` is not ML-DSA-44, ML-DSA-65 or ML-DSA-87;
+/// - [`JwkError::InvalidBase64Url`] when `pub` is not base64url;
 /// - [`JwkError::InvalidKeyLength`] when `pub` is not the length of the parameter set;
 /// - [`JwkError::FeatureDisabled`] when the `ml-dsa` feature is off.
 pub fn ml_dsa_external_mu(key: &Jwk, message: &[u8]) -> Result<[u8; 64], JwkError> {
