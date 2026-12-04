@@ -73,12 +73,11 @@ that ECDSA signatures are not DER, that ES256K signatures have a low `s`, exerci
 | `RS256`   | `Rsa2048`, `Rsa4096`  |         ❌         |         ❌         | ✅ with `CKM_RSA_PKCS` (`rsa_algorithm`)  |
 | `PS256`   | `Rsa2048`, `Rsa4096`  |         ❌         |         ❌         | ✅ with `CKM_RSA_PKCS_PSS` (`rsa_algorithm`) |
 
-The software backends never sign with RSA: the `rsa` crate's private-key operations are affected
-by RUSTSEC-2023-0071 and [ADR 0001](adr/0001-rsa-verification-only.md) keeps them out of the
-crate. RSA signing belongs to an HSM or a cloud KMS backend; `Pkcs11KeyStore` signs RSA in the
-module, with one of `RS256` and `PS256` per store (`rsa_algorithm`). Generating an RSA key in a
-software backend is `UnsupportedKeyType`, and an RSA key in a software key set file is refused
-when the file is opened.
+The software backends never sign with RSA: [ADR 0001](adr/0001-rsa-verification-only.md) keeps
+RSA private-key operations out of the crate. RSA signing belongs to an HSM or a cloud KMS
+backend; `Pkcs11KeyStore` signs RSA in the module, with one of `RS256` and `PS256` per store
+(`rsa_algorithm`). Generating an RSA key in a software backend is `UnsupportedKeyType`, and an RSA
+key in a software key set file is refused when the file is opened.
 
 ECDSA signatures of the software backends use RFC 6979 deterministic nonces, so the same key and
 input give the same signature. Backends are free to use random nonces.
