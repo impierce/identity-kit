@@ -893,6 +893,9 @@ impl KeyStore for EveryAlgorithm {
             JwsAlgorithm::ES384,
             JwsAlgorithm::RS256,
             JwsAlgorithm::PS256,
+            JwsAlgorithm::MlDsa44,
+            JwsAlgorithm::MlDsa65,
+            JwsAlgorithm::MlDsa87,
         ])
     }
 
@@ -1463,6 +1466,59 @@ fn key_signer_refuses_an_akp_key_without_alg() {
     );
 
     assert!(matches!(result, Err(KeyStoreError::InvalidKey { .. })));
+}
+
+/// The length of `pub` is checked without the `ml-dsa` feature too: it is the only check a
+/// signer over a remote store gets before it publishes the key.
+#[test]
+fn key_signer_refuses_an_akp_key_whose_pub_is_too_short() {
+    let public = jwk(r#"{"kty":"AKP","alg":"ML-DSA-44","pub":"AAAA"}"#);
+
+    let result = KeySigner::from_public_jwk(
+        EveryAlgorithm,
+        KeyId::new("k"),
+        JwsAlgorithm::MlDsa44,
+        public,
+    );
+
+    assert!(matches!(
+        result,
+        Err(KeyStoreError::InvalidKey { reason, .. })
+            if reason == "the given public JWK is not an ML-DSA public key"
+    ));
+}
+
+/// A `crv` on an `AKP` key is an extra member, as verification treats it.
+#[test]
+fn key_signer_ignores_a_crv_on_an_akp_key() {
+    let mut public: Value = serde_json::to_value(jwk(RFC9964_A1_JWK).public()).unwrap();
+    public["crv"] = json!("Ed25519");
+
+    let result = KeySigner::from_public_jwk(
+        EveryAlgorithm,
+        KeyId::new("k"),
+        JwsAlgorithm::MlDsa44,
+        serde_json::from_value(public).unwrap(),
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// A `crv` on an `RSA` key is an extra member, as it was before the key types were decided in
+/// one place.
+#[test]
+fn key_signer_ignores_a_crv_on_an_rsa_key() {
+    let keys: Value = serde_json::from_str(RFC7517_A2).unwrap();
+    let public = json!({ "kty": "RSA", "crv": "P-256", "n": keys["keys"][1]["n"], "e": keys["keys"][1]["e"] });
+
+    let result = KeySigner::from_public_jwk(
+        EveryAlgorithm,
+        KeyId::new("k"),
+        JwsAlgorithm::RS256,
+        serde_json::from_value(public).unwrap(),
+    );
+
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[cfg(feature = "ml-dsa")]
