@@ -211,10 +211,7 @@ fn fixed_size<const N: usize>(signature: &[u8]) -> Result<&[u8; N], Verification
 /// require. An RSA signature is an integer, so without this check a shorter or longer encoding
 /// of the same value (a leading zero byte dropped or added) would verify as well.
 #[cfg(feature = "rsa")]
-fn rsa_sized<'a>(
-    key: &rsa::RsaPublicKey,
-    signature: &'a [u8],
-) -> Result<&'a [u8], VerificationError> {
+fn rsa_sized<'a>(key: &rsa::PublicKey, signature: &'a [u8]) -> Result<&'a [u8], VerificationError> {
     use rsa::traits::PublicKeyParts as _;
     let expected = key.size();
     if signature.len() != expected {

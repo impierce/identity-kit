@@ -446,17 +446,16 @@ impl Jwk {
             KeyType::Rsa2048 | KeyType::Rsa4096 => {
                 use rsa::pkcs8::DecodePublicKey as _;
                 use rsa::traits::PublicKeyParts as _;
-                let key = rsa::RsaPublicKey::from_public_key_der(der).map_err(|e| {
-                    JwkError::InvalidKey {
+                let key =
+                    rsa::PublicKey::from_public_key_der(der).map_err(|e| JwkError::InvalidKey {
                         key: "RSA",
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
                 let expected_bits = match hint {
                     KeyType::Rsa4096 => 4096,
                     _ => 2048,
                 };
-                if key.n().bits_vartime() != expected_bits {
+                if key.n().bit_width_vartime() != expected_bits {
                     return Err(JwkError::KeyMismatch { expected: hint });
                 }
                 Self::from_rsa_public(
@@ -801,7 +800,7 @@ impl Jwk {
     }
 
     #[cfg(feature = "rsa")]
-    pub(crate) fn rsa_public_key(&self) -> Result<rsa::RsaPublicKey, JwkError> {
+    pub(crate) fn rsa_public_key(&self) -> Result<rsa::PublicKey, JwkError> {
         let (n, e) = self.rsa_public_components()?;
         if n.is_empty() || e.is_empty() {
             return Err(JwkError::InvalidKey {
@@ -819,7 +818,7 @@ impl Jwk {
                 .unwrap_or(value.len() - 1);
             value[first..].to_vec()
         };
-        rsa::RsaPublicKey::new(
+        rsa::PublicKey::new(
             rsa::BoxedUint::from_be_slice_vartime(&trim(&n)),
             rsa::BoxedUint::from_be_slice_vartime(&trim(&e)),
         )
