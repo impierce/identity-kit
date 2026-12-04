@@ -23,7 +23,7 @@ use crate::did::{
     ResolutionErrorKind, ResolutionOptions, ResolutionResult, VerificationMaterial,
     VerificationMethod, VerificationRelationship,
 };
-use crate::jose::{Jwk, JwkError};
+use crate::jose::{Jwk, JwkError, KeyType};
 use crate::resolver::{DidProducer, DidResolver, Hosting, MethodCapabilities, ProduceError};
 
 use super::check_accept;
@@ -366,9 +366,12 @@ impl DidProducer for DidKey {
         Self::METHOD
     }
 
-    /// Embedded, one key, never updated; the fragment is the Multikey string of the key.
+    /// Embedded, one key, never updated; the fragment is the Multikey string of the key. Refuses
+    /// `AKP` keys, which have no Multikey form and whose DID would be too long (ADR 0012).
     fn capabilities(&self) -> MethodCapabilities {
-        MethodCapabilities::new(Hosting::Embedded).with_single_key(true)
+        MethodCapabilities::new(Hosting::Embedded)
+            .with_single_key(true)
+            .with_refused_key_types(&[KeyType::Akp])
     }
 
     /// The document of [`DidKey::did`] for the one key in `keys`, with this method's options.

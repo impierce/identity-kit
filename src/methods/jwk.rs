@@ -26,7 +26,7 @@ use crate::did::{
     ResolutionError, ResolutionErrorKind, ResolutionOptions, ResolutionResult,
     VerificationMaterial, VerificationMethod, VerificationRelationship,
 };
-use crate::jose::Jwk;
+use crate::jose::{Jwk, KeyType};
 use crate::resolver::{DidProducer, DidResolver, Hosting, MethodCapabilities, ProduceError};
 
 use super::check_accept;
@@ -220,11 +220,13 @@ impl DidProducer for DidJwk {
         Self::METHOD
     }
 
-    /// Embedded, one key, never updated, verification method `#0`.
+    /// Embedded, one key, never updated, verification method `#0`; refuses `AKP` keys, whose DID
+    /// would be too long (ADR 0012).
     fn capabilities(&self) -> MethodCapabilities {
         MethodCapabilities::new(Hosting::Embedded)
             .with_single_key(true)
             .with_fixed_fragment(Self::FRAGMENT)
+            .with_refused_key_types(&[KeyType::Akp])
     }
 
     /// The document [`DidJwk::did`] of the one key in `keys` resolves to, which holds the key in

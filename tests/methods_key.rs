@@ -10,7 +10,7 @@ use identity_kit::did::{
 };
 #[cfg(feature = "rsa")]
 use identity_kit::jose::{DefaultVerifier, JwsAlgorithm, JwsVerifier as _, VerificationError};
-use identity_kit::jose::{Jwk, JwkError};
+use identity_kit::jose::{Jwk, JwkError, KeyType};
 use identity_kit::methods::DidKey;
 use identity_kit::methods::key::{DidKeyError, KeyFormat};
 use identity_kit::resolver::{DidProducer, DidResolver, Hosting, ProduceError, Resolver};
@@ -516,6 +516,7 @@ async fn producer_round_trip() {
     assert_eq!(capabilities.hosting, Hosting::Embedded);
     assert!(capabilities.single_key && !capabilities.updatable);
     assert_eq!(capabilities.fixed_fragment, None);
+    assert_eq!(capabilities.refused_key_types, [KeyType::Akp]);
 
     // A private key produces the document of its public part.
     let jwk: Jwk = serde_json::from_value(json!({

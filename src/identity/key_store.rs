@@ -254,6 +254,17 @@ impl KeyStoreIdentity {
         })
     }
 
+    /// Whether `kind` can take a key of `key_type`: a thumbprint takes any, a DID kind what its
+    /// registered producer doesn't always refuse.
+    fn accepts(&self, kind: &IdentityKind, key_type: KeyType) -> bool {
+        match kind {
+            IdentityKind::Did(method) => self
+                .producer(method)
+                .is_some_and(|producer| producer.capabilities().accepts(key_type)),
+            IdentityKind::JwkThumbprint => true,
+        }
+    }
+
     /// The registered producer for the method of `method`.
     fn producer(&self, method: &DidMethod) -> Option<&Arc<dyn DidProducer<Params = ()>>> {
         self.producers
@@ -287,6 +298,10 @@ impl KeyStoreIdentity {
         else {
             return Err(IdentityError::UnsupportedAlgorithm(alg));
         };
+        // Refused before generating, so no key is made only to be discarded.
+        if !self.accepts(kind, key_type) {
+            return Err(IdentityError::UnsupportedAlgorithm(alg));
+        }
         if !capabilities.can_generate {
             return Err(KeyStoreError::Unsupported("generate").into());
         }
@@ -368,8 +383,11 @@ impl fmt::Debug for KeyStoreIdentity {
 impl Identity for KeyStoreIdentity {
     /// The bound pairs, then, when key generation is on and the store can generate, every pair
     /// of a registered producer's method or the thumbprint with an algorithm the store
-    /// generates keys for. A generated pair can still fail when the producer refuses the key
-    /// type.
+    /// generates keys for, leaving out the [key types the producer always refuses]: no ML-DSA
+    /// with `did:key` or `did:jwk`. A generated pair can still fail when the producer refuses
+    /// the particular key.
+    ///
+    /// [key types the producer always refuses]: crate::resolver::MethodCapabilities::refused_key_types
     fn capabilities(&self) -> Vec<(IdentityKind, JwsAlgorithm)> {
         let mut pairs: Vec<(IdentityKind, JwsAlgorithm)> = self
             .read()
@@ -386,7 +404,8 @@ impl Identity for KeyStoreIdentity {
                 .chain([IdentityKind::JwkThumbprint]);
             for kind in kinds {
                 for &alg in &capabilities.algorithms {
-                    if KeyType::for_algorithm(alg).is_some()
+                    if KeyType::for_algorithm(alg)
+                        .is_some_and(|key_type| self.accepts(&kind, key_type))
                         && !pairs.contains(&(kind.clone(), alg))
                     {
                         pairs.push((kind.clone(), alg));

@@ -193,7 +193,8 @@ ML-DSA (RFC 9964) is pure ML-DSA with the empty context string, never HashML-DSA
 `from_spki_der(KeyType::Akp, ..)` reads a KMS key's `SubjectPublicKeyInfo` and takes the parameter
 set from its RFC 9881 algorithm OID. A remote signer that caps the message size signs the external μ of the signing input; the `KeyStore` trait
 stays as it is, and a remote store calls `ml_dsa_external_mu` inside its own `sign`. `did:key` and
-`did:jwk` refuse `AKP` keys as too long; `did:web` carries them (ADR 0012).
+`did:jwk` refuse `AKP` keys as too long and say so in `MethodCapabilities::refused_key_types`, so
+`KeyStoreIdentity` never offers or generates ML-DSA keys for them; `did:web` carries them (ADR 0012).
 
 With `jwe` (ADR 0009), the compact JWE of an encrypted response (OpenID4VP §8.3, HAIP §5):
 

@@ -11,7 +11,7 @@ use std::error::Error as _;
 use identity_kit::did::{
     DEFAULT_MAX_LEN, Did, DidDocument, DidError, DidUrl, ResolutionErrorKind, ResolutionOptions,
 };
-use identity_kit::jose::Jwk;
+use identity_kit::jose::{Jwk, KeyType};
 use identity_kit::methods::DidJwk;
 use identity_kit::resolver::{
     DereferenceError, DidProducer, DidResolver, Hosting, ProduceError, Resolver,
@@ -139,6 +139,7 @@ async fn create_operation() {
     assert_eq!(capabilities.hosting, Hosting::Embedded);
     assert!(capabilities.single_key && !capabilities.updatable);
     assert_eq!(capabilities.fixed_fragment, Some("0"));
+    assert_eq!(capabilities.refused_key_types, [KeyType::Akp]);
 
     // Create: serialize the JWK with the JSON Canonicalization Scheme (RFC 8785), base64url-encode
     // it, prefix `did:jwk:`. The specification's P-256 example is in JCS order, so the same key

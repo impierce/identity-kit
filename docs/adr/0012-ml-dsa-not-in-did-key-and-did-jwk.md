@@ -35,7 +35,10 @@ the length assumptions of resolvers, HTTP servers and logs that carry DIDs in UR
 
 - An identity that must be resolvable without a web server (`did:key`, `did:jwk`) stays on
   classic keys; an issuer that wants ML-DSA uses `did:web`.
+- Both producers declare it: their `MethodCapabilities::refused_key_types` is `[KeyType::Akp]`.
 - `KeyStoreIdentity` with a `did:key` or `did:jwk` producer refuses to bind an ML-DSA key, with
-  `ProduceError::UnsupportedKey` and the too-long error as its source.
+  `ProduceError::UnsupportedKey` and the too-long error as its source. With key generation on,
+  its capabilities offer ML-DSA with the JWK thumbprint only, and asking for an ML-DSA `did:key`
+  or `did:jwk` fails with `IdentityError::UnsupportedAlgorithm` before any key is generated.
 - Revisit this when a method specification defines a short form for large keys (a hash of the
   key, say), or when the DID length limits are raised for another reason.
