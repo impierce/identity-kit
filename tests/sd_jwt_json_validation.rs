@@ -2099,6 +2099,60 @@ async fn one_key_does_not_count_twice() {
     assert_eq!(asked.take().len(), 1);
 }
 
+/// A `kid` names one key, whatever else a header carries next to it: a key reference tries
+/// the `kid` first. `sign_json` does not write two headers with one `kid`, and a validator
+/// refuses them before any key is looked for.
+#[tokio::test]
+async fn headers_with_one_kid_name_one_key() {
+    let keys = keys().await;
+    let (validator, asked) = validator(&keys);
+    let counting = Counting(keys.es256.clone(), AtomicUsize::new(0));
+    let kid = keys.es256.kid().unwrap();
+    let named = json!({"alg": "ES256", "typ": TYP, "kid": kid});
+    let payload = json!({"iss": ISSUER, "vct": VCT, "iat": issued_at().unix_seconds()});
+    let single = builder().sign_json(&[&keys.es256]).await.unwrap();
+
+    for (parameter, value) in [
+        ("jku", json!("https://issuer.example/jwks.json")),
+        (
+            "jwk",
+            serde_json::to_value(keys.es256.public_jwk()).unwrap(),
+        ),
+    ] {
+        let mut extended = named.clone();
+        extended[parameter] = value;
+        let headers: [JwsHeader; 2] = [
+            serde_json::from_value(named.clone()).unwrap(),
+            serde_json::from_value(extended.clone()).unwrap(),
+        ];
+        for [first, second] in [[0, 1], [1, 0]] {
+            let error = SdJwtBuilder::new(payload.as_object().unwrap().clone())
+                .sign_json(&[
+                    (&headers[first], &counting as &dyn Signer),
+                    (&headers[second], &counting),
+                ])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    SdJwtError::Format(reason)
+                        if reason == "the headers of signatures 0 and 1 name the same key"
+                ),
+                "{parameter}: {error:?}"
+            );
+            assert_eq!(counting.1.load(Ordering::Relaxed), 0);
+        }
+
+        let error = validator
+            .validate_json(&cosigned(&single, &extended, &keys.es256).await, &options())
+            .await
+            .unwrap_err();
+        assert!(is_repeated(&error, (0, 1)), "{parameter}: {error:?}");
+        assert_eq!(asked.take().len(), 0, "{parameter}");
+    }
+}
+
 /// A signer that counts how often it is asked to sign.
 struct Counting<S>(S, AtomicUsize);
 

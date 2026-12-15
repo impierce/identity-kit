@@ -71,7 +71,11 @@ validator.
    gives the flattened syntax. The builders sign with several signers (`sign_json`), each with
    its own `alg` and `kid`, and check every header before the first signature is made, so that
    they do not write what a validator of this crate refuses: a header without a key, two that
-   name one key, headers that differ in `typ`, `crit`.
+   name one key, headers that differ in `typ`, `crit`. Two headers name one key when they have
+   the same `kid`, whatever else they carry (a `kid` is the first reference a header makes),
+   the same key by value or the same first certificate, or, without a `kid`, the same `jku`.
+   The validator refuses such headers by the same rule, one function for both, so that the
+   two cannot drift apart.
 5. **The key binding JWT covers the first signature.** RFC 9901 §8.1 takes `sd_hash` over a
    compact serialization "built by concatenating the protected header, the payload, and the
    signature", with the disclosures. The flattened syntax has one signature. For the general
@@ -106,9 +110,10 @@ validator.
      algorithm;
    - at least one signature must count. The only signature of an SD-JWT in an algorithm that is
      not accepted is refused as for a compact SD-JWT (`ValidationError::DisallowedAlgorithm`);
-   - no two signatures that count are made with one key, compared by JWK thumbprint
-     (`SdJwtValidationError::RepeatedKey`): the same entry given twice would otherwise count as
-     two signatures;
+   - no two signatures that count are made with one key (`SdJwtValidationError::RepeatedKey`):
+     the same entry given twice would otherwise count as two signatures. Two headers that name
+     one key, by the rule of the builders (decision 4), are refused before any key is looked
+     up; keys named differently are compared by JWK thumbprint once resolved;
    - all of them are by one party. With `iss`, every key must belong to that issuer. Without
      `iss`, the issuer is the subject of the certificate a signature comes with (SD-JWT VC
      §3.5), and the leaf certificates of the signatures that count must have one subject

@@ -200,9 +200,11 @@ impl SdJwtBuilder {
     ///
     /// - every header has the same `typ`, or none has one;
     /// - of several signers, each header names its key (`kid`, `jwk`, `x5c` or `jku`), and no
-    ///   two name the same one: a second signature with a key adds nothing to the first, and
-    ///   validation refuses it. A [`Signer`] does not expose its key, so two headers that
-    ///   name one key differently are not noticed here;
+    ///   two name the same one: the same `kid`, whatever else the headers carry, the same key
+    ///   by value, the same first certificate, or, without a `kid`, the same `jku`. A second
+    ///   signature with a key adds nothing to the first, and validation refuses it by the same
+    ///   rule. A [`Signer`] does not expose its key, so two headers that name one key
+    ///   differently are not noticed here;
     /// - no header has `crit`, `disclosures` or `kb_jwt`.
     ///
     /// # Errors
@@ -375,8 +377,8 @@ fn nests_deeper_than(value: &Value, limit: usize) -> bool {
     }
 }
 
-/// What names the key of a header, for [`check_json_headers`]: its `kid`, the public part of
-/// its `jwk`, the first certificate of its `x5c` and its `jku`.
+/// What names the key of a header, for [`name_one_key`]: its `kid`, the public part of its
+/// `jwk`, the first certificate of its `x5c` and its `jku`.
 fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
     [
         header.kid.clone().map(Value::String),
@@ -392,11 +394,23 @@ fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
     ]
 }
 
-/// Whether two headers with these [`key_names`] name one key: the same key by value, the
-/// same certificate, or the same names throughout.
-fn name_one_key(a: &[Option<Value>; 4], b: &[Option<Value>; 4]) -> bool {
+/// Whether the headers `a` and `b` of two signatures over one payload name one key: the same
+/// `kid`, the same key by value, the same first certificate, or, without a `kid`, the same
+/// `jku`.
+///
+/// A `kid` is the first reference a header makes ([`KeyReference::header_candidates`]), so
+/// one `kid` is one key, whatever else either header carries. The same key by other names
+/// (two `kid`s of one key, a certificate and a key by value) needs the key to tell.
+///
+/// [`SdJwtBuilder::sign_json`] refuses such headers, and the validator refuses them before
+/// it looks up a key: one rule for both, so that the builder does not write what the
+/// validator refuses.
+///
+/// [`KeyReference::header_candidates`]: crate::resolver::KeyReference::header_candidates
+pub(super) fn name_one_key(a: &JwsHeader, b: &JwsHeader) -> bool {
+    let (a, b) = (key_names(a), key_names(b));
     let same = |i: usize| a[i].is_some() && a[i] == b[i];
-    a == b || same(1) || same(2)
+    same(0) || same(1) || same(2) || (same(3) && a[0].is_none() && b[0].is_none())
 }
 
 /// Checks the headers of [`SdJwtBuilder::sign_json`], as it documents.
@@ -427,7 +441,7 @@ fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwt
         }
         if let Some(first) = signers[..index]
             .iter()
-            .position(|(other, _)| name_one_key(&key_names(other), &names))
+            .position(|(other, _)| name_one_key(other, header))
         {
             return Err(SdJwtError::Format(format!(
                 "the headers of signatures {first} and {index} name the same key"

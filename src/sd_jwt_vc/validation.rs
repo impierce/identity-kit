@@ -72,6 +72,7 @@ use serde_json::Value;
 
 use crate::vc::Timestamp;
 
+use super::builder::name_one_key;
 use super::{
     Confirmation, SdJwt, SdJwtCredentialV2, SdJwtCredentialV2Error, SdJwtError, SdJwtJson, SdJwtVc,
     SdJwtVcError,
@@ -411,6 +412,12 @@ pub enum SdJwtValidationError {
     /// Two signatures that count were made with one key: the same entry given twice, or one
     /// signer under two headers. Each signature that counts stands for a key of the issuer;
     /// the same key twice adds nothing, and would let one signature pass for several.
+    ///
+    /// Two headers that name one key, by the rule
+    /// [`SdJwtBuilder::sign_json`](super::SdJwtBuilder::sign_json) holds the headers it signs
+    /// to (the same `kid`, key by value or first certificate, or, without a `kid`, the same
+    /// `jku`), are refused before any key is looked up; two that name it differently, once
+    /// the keys are resolved, by their JWK thumbprints.
     #[error("signatures {first} and {second} are made with the same key")]
     RepeatedKey {
         /// The position of the earlier of the two signatures.
@@ -691,8 +698,8 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     ///   [`required_algorithms`](SdJwtValidationOptions::required_algorithms) says which must
     ///   be there: one that counts in each of those algorithms
     ///   ([`SdJwtValidationError::MissingSignature`]).
-    /// - No two signatures that count are made with one key
-    ///   ([`SdJwtValidationError::RepeatedKey`]), and all of them are by one party: the issuer
+    /// - No two signatures that count name one key in their headers, or are made with one
+    ///   key ([`SdJwtValidationError::RepeatedKey`]), and all of them are by one party: the issuer
     ///   `iss` names, to whom every key must belong, or, for an SD-JWT without `iss`, the one
     ///   subject of the certificates they come with: one subject name from one issuing CA,
     ///   whose chains end at one trust anchor
@@ -1434,6 +1441,23 @@ fn read_signatures<C: Member>(
         } else {
             Read::Ignored
         });
+    }
+    // Two headers that name one key, as `sign_json` does not write them.
+    let headers: Vec<(usize, &JwsHeader)> = read
+        .iter()
+        .enumerate()
+        .filter_map(|(index, read)| match read {
+            Read::Member(member) => Some((index, &member.1)),
+            _ => None,
+        })
+        .collect();
+    for (position, &(second, header)) in headers.iter().enumerate() {
+        if let Some(&(first, _)) = headers[..position]
+            .iter()
+            .find(|(_, other)| name_one_key(other, header))
+        {
+            return Err(SdJwtValidationError::RepeatedKey { first, second });
+        }
     }
     Ok(read)
 }
