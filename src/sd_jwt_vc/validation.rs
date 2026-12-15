@@ -18,7 +18,7 @@
 //!    list some). This is decided before step 1 for an SD-JWT that is yet to be parsed
 //!    ([`validate`](SdJwtCredentialValidator::validate),
 //!    [`validate_v2`](SdJwtCredentialValidator::validate_v2)): for one in another algorithm
-//!    the `typ`, the disclosures and the payload are not read, no key is looked up and nothing
+//!    the `typ`, the disclosures and the claims of the payload are not read, no key is looked up and nothing
 //!    is verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key ([`KeyReference::candidates`], with
 //!    the issuer, `iss` or the credential's `issuer`, as `iss`): a `kid` that is a DID URL of
 //!    the form `did:…#fragment` (a path or DID parameters such as `versionId` are refused, as
@@ -563,18 +563,13 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         Ok((reference, key))
     }
 
-    /// The holder's key `cnf` names: `cnf.jwk` as it is, since the issuer signed it, or the
-    /// key a `cnf.kid` resolves to for [`KeyRole::Subject`].
+    /// The holder's key `reference`, read from `cnf`, names: `cnf.jwk` as it is, since the
+    /// issuer signed it, or the key a `cnf.kid` resolves to for [`KeyRole::Subject`].
     async fn holder_key(
         &self,
-        cnf: Option<&Confirmation>,
+        reference: KeyReference,
         time: TimeOptions,
     ) -> Result<(KeyReference, Jwk), SdJwtValidationError> {
-        let cnf = cnf.ok_or(SdJwtValidationError::NoHolderKey(
-            KeyReferenceError::Missing,
-        ))?;
-        let reference =
-            KeyReference::from_confirmation(cnf).map_err(SdJwtValidationError::NoHolderKey)?;
         let key = match &reference {
             KeyReference::Jwk(jwk) => jwk.public(),
             reference => self
@@ -626,6 +621,13 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         let kb_jwt = sd_jwt
             .key_binding_jwt()
             .ok_or(SdJwtValidationError::KeyBindingRequired)?;
+        // Where the holder's key is named comes first, as it needs nothing of the key binding
+        // JWT; the key is resolved once the JWT's algorithm is known to be accepted.
+        let cnf = cnf.ok_or(SdJwtValidationError::NoHolderKey(
+            KeyReferenceError::Missing,
+        ))?;
+        let reference =
+            KeyReference::from_confirmation(cnf).map_err(SdJwtValidationError::NoHolderKey)?;
         let jws = kb_jwt.decode().map_err(ValidationError::from)?;
         if !required.accepted_algorithms.accepts(jws.alg()) {
             return Err(SdJwtValidationError::DisallowedKeyBindingAlgorithm(
@@ -634,7 +636,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         }
         // One validation time for the holder's key and the key binding JWT.
         let time = required.time.pinned();
-        let holder_key = self.holder_key(cnf, time).await?;
+        let holder_key = self.holder_key(reference, time).await?;
         match jws.header().typ.as_deref() {
             Some(super::KB_JWT_TYP) => {}
             found => {

@@ -350,12 +350,12 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
     ) -> Result<PresentedCredentialV2, ValidationError> {
         #[cfg(feature = "sd-jwt")]
         if enveloped.is_sd_jwt() {
-            let sd_jwt = enveloped.to_sd_jwt()?;
-            // On the header alone, before the disclosures are processed; a header that does
+            // On the issuer-signed JWT alone, before the disclosures are parsed; one that does
             // not decode is reported by the parsing that follows.
-            if let Ok(jws) = sd_jwt.jwt().decode() {
+            if let Some(Ok(jws)) = enveloped.sd_jwt_issuer_signed_jwt().map(CompactJws::decode) {
                 check_algorithm(jws.alg(), &options.credentials.accepted_algorithms)?;
             }
+            let sd_jwt = enveloped.to_sd_jwt()?;
             let credential =
                 SdJwtCredentialV2::from_sd_jwt_with(sd_jwt, &options.credentials.additional_typ)
                     .map_err(crate::sd_jwt_vc::SdJwtValidationError::from)?;

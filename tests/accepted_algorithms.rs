@@ -1007,6 +1007,97 @@ async fn enveloped_sd_jwt_credential_is_held_to_the_credential_and_key_binding_l
     assert_eq!(asked.take(), []);
 }
 
+/// A credential without `cnf` names no holder key, and that is reported first: whether or not
+/// the algorithm of its key binding JWT is accepted, the JWT is not looked at.
+#[tokio::test]
+async fn a_credential_without_cnf_reports_no_holder_key_before_the_key_binding_algorithm() {
+    let (resolver, asked) = recording();
+    let validator = SdJwtCredentialValidator::new(resolver, DefaultVerifier);
+    let issuer = issuer();
+    let unbound = SdJwtVcBuilder::new("https://credentials.example.com/identity_credential")
+        .with_issuer(issuer.did.as_str())
+        .with_kid(issuer.kid.as_str())
+        .with_issued_at(issued_at())
+        .with_expires_at(expires_at())
+        .with_claim("given_name", "John")
+        .sign(&issuer.signer)
+        .await
+        .unwrap()
+        .sign_key_binding(&key_binding(), &holder().signer)
+        .await
+        .unwrap();
+    for accepted in [
+        AcceptedAlgorithms::any(),
+        AcceptedAlgorithms::only([ES256]),
+        AcceptedAlgorithms::only([EdDSA]),
+        AcceptedAlgorithms::only([]),
+    ] {
+        let options = sd_jwt_options()
+            .with_key_binding(key_binding_options().with_accepted_algorithms(accepted.clone()));
+        let result = validator.validate(unbound.sd_jwt(), &options).await;
+        assert!(
+            matches!(
+                result,
+                Err(SdJwtValidationError::NoHolderKey(
+                    identity_kit::resolver::KeyReferenceError::Missing
+                ))
+            ),
+            "{accepted:?}: {result:?}"
+        );
+        assert_eq!(asked.take(), [KeyRole::Issuer], "{accepted:?}");
+    }
+}
+
+/// The algorithm of an enveloped SD-JWT credential is refused on its issuer-signed JWT alone:
+/// a disclosure that does not parse is not reached.
+#[tokio::test]
+async fn refused_algorithm_of_an_enveloped_sd_jwt_is_reported_before_its_disclosures_are_parsed() {
+    let (resolver, asked) = recording();
+    let validator = JwtPresentationValidator::new(resolver, DefaultVerifier);
+    let compact = sd_jwt_credential_v2().await.sd_jwt().to_string();
+    let (jwt, rest) = compact.split_once('~').unwrap();
+    // Three zero bytes: base64url, but no JSON array.
+    let malformed = EnvelopedVc::new(
+        EnvelopedVc::SD_JWT_MEDIA_TYPE,
+        &format!("{jwt}~AAAA~{rest}"),
+    )
+    .unwrap();
+    let vp = present_v2([malformed]).await;
+    let options = |issuer: &[JwsAlgorithm]| {
+        presentation_options().with_credentials(
+            credential_options()
+                .with_status(StatusPolicy::SkipAll)
+                .with_accepted_algorithms(issuer),
+        )
+    };
+
+    let error = credential_error(
+        validator
+            .validate_v2(&vp, &options(&[ES256]))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        matches!(error, ValidationError::DisallowedAlgorithm(EdDSA)),
+        "{error:?}"
+    );
+    assert_eq!(asked.take(), [KeyRole::Subject], "the holder's key only");
+
+    // Accepted, the issuer-signed JWT leads on to the disclosure, which does not parse.
+    let error = credential_error(
+        validator
+            .validate_v2(&vp, &options(&[EdDSA]))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        !matches!(error, ValidationError::DisallowedAlgorithm(_)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("id"), "{error}");
+    assert_eq!(asked.take(), [KeyRole::Subject]);
+}
+
 /// The issuer's algorithm is refused on the header of the issuer-signed JWT alone: before the
 /// `typ` is looked at and the disclosures are processed, and for a parsed credential before
 /// its `iss` is.

@@ -407,8 +407,10 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   list of the credential options reaches);
   `with_accepted_algorithms_for_presentation_and_credentials` sets one list on a presentation,
   its credentials and their key binding JWTs. A token in another algorithm is refused once its
-  header is decoded: its payload is not read (for a status list token, the list is not
-  decompressed), no key is resolved and nothing is verified. The list governs the `alg` of the
+  header is decoded: its claims are not read (for a status list token, the list is not
+  decompressed), no key is resolved for it and nothing is verified. A linked presentation and
+  a domain linkage credential are first checked for their DID and origin, so one of another
+  party is reported as such whatever its algorithm. The list governs the `alg` of the
   JWS; the algorithms the certificates of an `x5c` chain are signed in are the `X509Resolver`'s,
   `SubjectHolderRelationship`, `FailFast`, one format-agnostic `StatusCheck` trait over
   `CredentialStatus::Vcdm` (and `CredentialStatus::StatusClaim` with `status-list`, for the

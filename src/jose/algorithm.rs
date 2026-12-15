@@ -184,7 +184,10 @@ impl TryFrom<JwsAlgorithm> for jsonwebtoken::Algorithm {
 /// only.
 ///
 /// A validator holds the `alg` of a JWS to its list as soon as it has decoded the header: for a
-/// signature in an algorithm outside the list no key is resolved and nothing is verified. A
+/// signature in an algorithm outside the list no key is resolved and nothing is verified. Its
+/// claims are not read either, except where a validator checks the party first: a linked
+/// presentation of another DID and a domain linkage credential of another origin are reported
+/// as such whatever their algorithm. A
 /// verifier that announces the algorithms it supports (the `alg_values` of OpenID4VP, say)
 /// hands the same list to the validator.
 ///
