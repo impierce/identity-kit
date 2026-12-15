@@ -18,7 +18,7 @@ Add it to a project with `cargo add identity-kit`. The API reference is on [docs
 
 - ✅ `Did`, `DidUrl` and `DidMethod` parsing and validation per [W3C DID Core](https://www.w3.org/TR/did-core/)
 - ✅ `DidDocument` data model and [DID Resolution](https://www.w3.org/TR/did-resolution/) types
-- ✅ JWK and compact JWS ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) with EdDSA, ECDSA, RSA and ML-DSA ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) verification
+- ✅ JWK, compact JWS and the JWS JSON Serialization with several signatures ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) with EdDSA, ECDSA, RSA and ML-DSA ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) verification
 - ✅ Compact JWE ([RFC 7516](https://www.rfc-editor.org/rfc/rfc7516)) with ECDH-ES on P-256 and AES-GCM, for the encrypted responses the [OpenID4VC High Assurance Interoperability Profile](https://openid.net/specs/openid4vc-high-assurance-interoperability-profile-1_0.html) requires
 - ✅ `KeyStore` trait designed for remote signers, with in-memory and file-based backends
 - ✅ PKCS#11 key store backend, tested against SoftHSM2

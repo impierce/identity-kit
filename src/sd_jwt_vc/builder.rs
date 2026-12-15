@@ -191,12 +191,26 @@ impl SdJwtBuilder {
     /// once with each of `signers` under its header, with every disclosure. Each signature has
     /// its own `alg` and `kid`, so one credential can be signed in several algorithms.
     ///
+    /// One signer gives the general syntax with one signature;
+    /// [`SdJwtJson::into_flattened`] makes it the flattened one (§8.2).
+    ///
+    /// The headers are checked before the first signer is asked to sign, so that a refused
+    /// call has used no key, and so that what comes out is an SD-JWT a validator of this
+    /// crate does not refuse for its headers:
+    ///
+    /// - every header has the same `typ`, or none has one;
+    /// - of several signers, each header names its key (`kid`, `jwk`, `x5c` or `jku`), and no
+    ///   two name the same one: a second signature with a key adds nothing to the first, and
+    ///   validation refuses it. A [`Signer`] does not expose its key, so two headers that
+    ///   name one key differently are not noticed here;
+    /// - no header has `crit`, `disclosures` or `kb_jwt`.
+    ///
     /// # Errors
     ///
     /// As [`encode`](Self::encode), or [`SdJwtError::Jws`] with what
     /// [`encode_json`](crate::jose::encode_json) refuses: no signer, too many, a header whose
-    /// `alg` is not its signer's, a signer that fails. [`SdJwtError::Format`] for a header
-    /// with `disclosures` or `kb_jwt`, which are unprotected header parameters.
+    /// `alg` is not its signer's or with `crit`, a signer that fails. [`SdJwtError::Format`]
+    /// for headers the list above refuses.
     ///
     /// # Panics
     ///
@@ -205,6 +219,7 @@ impl SdJwtBuilder {
         self,
         signers: &[(&JwsHeader, &dyn Signer)],
     ) -> Result<SdJwtJson, SdJwtError> {
+        check_json_headers(signers)?;
         let encoded = self.encode()?;
         let payload = serde_json::to_vec(&encoded.payload).expect("a JSON object serializes");
         let jws = encode_json(&payload, signers).await?;
@@ -358,6 +373,68 @@ fn nests_deeper_than(value: &Value, limit: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// What names the key of a header, for [`check_json_headers`]: its `kid`, the public part of
+/// its `jwk`, the first certificate of its `x5c` and its `jku`.
+fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
+    [
+        header.kid.clone().map(Value::String),
+        header
+            .jwk
+            .as_ref()
+            .and_then(|jwk| serde_json::to_value(jwk.public()).ok()),
+        header
+            .additional
+            .get("x5c")
+            .map(|x5c| x5c.get(0).unwrap_or(x5c).clone()),
+        header.additional.get("jku").cloned(),
+    ]
+}
+
+/// Whether two headers with these [`key_names`] name one key: the same key by value, the
+/// same certificate, or the same names throughout.
+fn name_one_key(a: &[Option<Value>; 4], b: &[Option<Value>; 4]) -> bool {
+    let same = |i: usize| a[i].is_some() && a[i] == b[i];
+    a == b || same(1) || same(2)
+}
+
+/// Checks the headers of [`SdJwtBuilder::sign_json`], as it documents.
+fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwtError> {
+    for (index, (header, _)) in signers.iter().enumerate() {
+        for name in [SdJwtJson::DISCLOSURES, SdJwtJson::KB_JWT] {
+            if header.additional.contains_key(name) {
+                return Err(SdJwtError::Format(format!(
+                    "`{name}` in the protected header of signature {index}; it is an \
+                     unprotected header parameter"
+                )));
+            }
+        }
+        if signers[0].0.typ != header.typ {
+            return Err(SdJwtError::Format(format!(
+                "the headers of signatures 0 and {index} differ in `typ`"
+            )));
+        }
+        if signers.len() == 1 {
+            continue;
+        }
+        let names = key_names(header);
+        if names.iter().all(Option::is_none) {
+            return Err(SdJwtError::Format(format!(
+                "the header of signature {index} names no key; of several signatures, each \
+                 names its own"
+            )));
+        }
+        if let Some(first) = signers[..index]
+            .iter()
+            .position(|(other, _)| name_one_key(&key_names(other), &names))
+        {
+            return Err(SdJwtError::Format(format!(
+                "the headers of signatures {first} and {index} name the same key"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

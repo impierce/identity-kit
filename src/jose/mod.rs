@@ -1,5 +1,6 @@
 //! JSON Object Signing and Encryption: keys, algorithms, signature verification, the compact
-//! and the JSON JWS serialization and, with `jwe`, the compact JWE serialization.
+//! JWS serialization and the JWS JSON Serialization and, with `jwe`, the compact JWE
+//! serialization.
 //!
 //! This is the crate's signature layer. Everything above it (DID documents, credentials) carries a
 //! [`Jwk`] and a [`JwsAlgorithm`] and hands signing input to a [`JwsVerifier`] or a [`Signer`]:

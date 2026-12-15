@@ -587,12 +587,16 @@ impl SdJwtCredentialV2Builder {
     /// names that signer's key, as [`sign`](Self::sign) sets it. An issuer with a classic and
     /// a post-quantum key signs one credential with both this way.
     ///
-    /// A `kid` given to the builder names one key, so it is used with one signer only.
+    /// A `kid` given to the builder names one key, so it is used with one signer only. Every
+    /// signer must name its key, by its `kid` or its certificate chain: a validator finds the
+    /// key of a signature in no other way. One signer gives the general syntax with one
+    /// signature; [`SdJwtJson::into_flattened`] makes it the flattened one.
     ///
     /// # Errors
     ///
     /// As [`sign`](Self::sign) and [`SdJwtBuilder::sign_json`]. [`SdJwtError::Format`] when the
-    /// builder was given a `kid` and there are several signers.
+    /// builder was given a `kid` and there are several signers, when a signer names no key,
+    /// and when two signers name the same one. Nothing is signed then.
     ///
     /// # Panics
     ///

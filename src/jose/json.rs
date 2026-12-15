@@ -8,7 +8,6 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::compact::header_from_value;
 use super::{CompactJws, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, strict_json};
 
 /// A JWS in the JWS JSON Serialization (RFC 7515 §7.2), decoded but not verified: a payload and
@@ -21,30 +20,36 @@ use super::{CompactJws, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, st
 ///
 /// Every signature is over `protected || '.' || payload`, the signing input of the compact
 /// serialization with the same protected header, so each one is also a compact JWS:
-/// [`JsonSignature::to_compact`].
+/// [`JsonSignature::decode`] to verify it, [`JsonSignature::to_compact`] to convert it.
 ///
 /// # What `parse` refuses
 ///
 /// Parsing is stricter than RFC 7515 asks, since this is the input of signature validation:
 ///
-/// - An object, at any depth and in a decoded protected header too, that names a member
-///   twice. JSON parsers disagree on which of the two they return, and two parties must not
-///   read one JWS differently.
+/// - An object that names a member twice: anywhere in the document, a member this type does
+///   not know included, and in a decoded protected header. JSON parsers disagree on which of
+///   the two they return, and two parties must not read one JWS differently. The payload is
+///   not read here; what reads it decides about its member names.
 /// - A `payload` that is missing (a detached payload, RFC 7515 Appendix F), or `b64: false`
-///   (RFC 7797), which would make `payload` something else than base64url.
+///   (RFC 7797), which would make `payload` something else than base64url. `b64: true` is
+///   what a JWS without `b64` is, and accepted as long as no `crit` names it: this crate
+///   refuses every `crit` when a signature is [decoded](JsonSignature::decode).
 /// - `signatures` next to the `protected`, `header` or `signature` of the flattened syntax
 ///   (§7.2.2), neither of them, an empty `signatures`, or more than
-///   [`MAX_SIGNATURES`](Self::MAX_SIGNATURES) of them.
+///   [`MAX_SIGNATURES`](Self::MAX_SIGNATURES) of them. The bound is held while the text is
+///   read: the signatures beyond it are counted and not built.
 /// - A signature without a protected header that carries `alg`. RFC 7515 lets `alg` stand in
 ///   the unprotected header; then no signature covers the algorithm it is to be verified with.
-/// - A `protected` or `header` that is present and empty (§7.2.1 has them absent then), and a
-///   Header Parameter in both of them (§7.2.1: the names must be disjoint).
+/// - A `protected` or `header` that is present and empty (§7.2.1 has them absent then; so
+///   `"header": {}` is refused), and a Header Parameter in both of them (§7.2.1: the names
+///   must be disjoint).
 /// - `crit` or `b64` in an unprotected header: both must be integrity-protected (RFC 7515
-///   §4.1.11, RFC 7797 §6).
+///   §4.1.11, RFC 7797 §3).
 ///
 /// Members this type does not know, at the top level and in a signature, are ignored as §7.2.1
-/// requires, and not kept. A signature in an algorithm this crate does not know parses, so
-/// that the others can be verified: its [`alg`](JsonSignature::alg) is `None`.
+/// requires: they are held to the rule on repeated names, and neither built nor kept. A
+/// signature in an algorithm this crate does not know parses, so that the others can be
+/// verified: its [`alg`](JsonSignature::alg) is `None`.
 ///
 /// # Examples
 ///
@@ -63,8 +68,10 @@ use super::{CompactJws, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, st
 /// assert!(jws.is_flattened());
 /// let [signature] = jws.signatures() else { unreachable!() };
 /// assert_eq!(signature.alg(), Some(JwsAlgorithm::ES256));
-/// assert_eq!(signature.kid(), Some("e9bc097a-ce51-4036-9562-d2ade882db0d"));
-/// assert!(signature.to_compact().starts_with("eyJhbGciOiJFUzI1NiJ9."));
+/// // The `kid` is in the unprotected header, which no signature covers.
+/// assert_eq!(signature.protected_kid(), None);
+/// assert_eq!(signature.unprotected_kid(), Some("e9bc097a-ce51-4036-9562-d2ade882db0d"));
+/// assert!(signature.decode()?.as_str().starts_with("eyJhbGciOiJFUzI1NiJ9."));
 /// # Ok::<(), identity_kit::jose::JwsError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,15 +119,50 @@ impl JsonJws {
     /// A [`JwsError`] for what the [type documentation](Self#what-parse-refuses) lists, and for
     /// a member that is not of its type or not base64url.
     pub fn parse(json: &str) -> Result<Self, JwsError> {
-        let value = strict_json::from_slice(json.as_bytes()).map_err(|e| {
-            JwsError::InvalidJsonSerialization {
-                reason: "not JSON with every member named once".to_owned(),
-                source: Some(e),
+        Self::parse_noting(json, &[]).map(|(jws, _)| jws)
+    }
+
+    /// [`parse`](Self::parse), with the first of `names` that is a member of the JWS or of one
+    /// of its signatures. This type knows none of them, so they are ignored and not kept;
+    /// what the JWS carries may know that such a member is in the wrong place.
+    pub(crate) fn parse_noting<'a>(
+        json: &str,
+        names: &[&'a str],
+    ) -> Result<(Self, Option<&'a str>), JwsError> {
+        // The text is read twice: once without building anything, for repeated names and the
+        // number of signatures, and once to build the members this type knows.
+        match strict_json::check(json.as_bytes(), Some(("signatures", Self::MAX_SIGNATURES))) {
+            Ok(()) => {}
+            Err(strict_json::CheckError::TooMany(count)) => {
+                return Err(JwsError::TooManySignatures {
+                    count,
+                    max: Self::MAX_SIGNATURES,
+                });
             }
+            Err(strict_json::CheckError::Json(e)) => {
+                return Err(JwsError::InvalidJsonSerialization {
+                    reason: "not JSON with every member named once".to_owned(),
+                    source: Some(e),
+                });
+            }
+        }
+        let value = strict_json::members(
+            json.as_bytes(),
+            &["payload", "protected", "header", "signature"],
+            ("signatures", &["protected", "header", "signature"]),
+            names,
+        )
+        .map_err(|e| JwsError::InvalidJsonSerialization {
+            reason: "not JSON".to_owned(),
+            source: Some(e),
         })?;
         let Value::Object(mut object) = value else {
             return Err(invalid("not a JSON object"));
         };
+        let mut noted = names
+            .iter()
+            .copied()
+            .find(|name| object.contains_key(*name));
         let payload = match object.swap_remove("payload") {
             Some(Value::String(payload)) => payload,
             Some(_) => return Err(invalid("`payload` is not a string")),
@@ -146,22 +188,24 @@ impl JsonJws {
         if entries.is_empty() {
             return Err(invalid("`signatures` is empty"));
         }
-        if entries.len() > Self::MAX_SIGNATURES {
-            return Err(JwsError::TooManySignatures {
-                count: entries.len(),
-                max: Self::MAX_SIGNATURES,
-            });
+        let mut signatures = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if noted.is_none()
+                && let Value::Object(entry) = &entry
+            {
+                noted = names.iter().copied().find(|name| entry.contains_key(*name));
+            }
+            signatures.push(JsonSignature::from_value(entry, &payload)?);
         }
-        let signatures = entries
-            .into_iter()
-            .map(|entry| JsonSignature::from_value(entry, &payload))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            payload,
-            decoded,
-            signatures,
-            flattened,
-        })
+        Ok((
+            Self {
+                payload,
+                decoded,
+                signatures,
+                flattened,
+            },
+            noted,
+        ))
     }
 
     /// `jws` in the flattened syntax, with no unprotected header.
@@ -242,7 +286,8 @@ impl JsonJws {
     ///
     /// [`JwsError::InvalidJsonSerialization`] when there is no signature at `index`,
     /// [`JwsError::DuplicateHeaderParameter`] when the protected header of that signature has
-    /// `name`, and [`JwsError::InvalidHeader`] for `crit` and `b64`.
+    /// `name`, and [`JwsError::InvalidJsonSerialization`] for `crit` and `b64`, which must be
+    /// integrity-protected.
     pub fn set_unprotected(
         &mut self,
         index: usize,
@@ -265,6 +310,26 @@ impl JsonJws {
             .get_mut(index)?
             .unprotected
             .shift_remove(name)
+    }
+
+    /// Removes the signature at `index`, with its headers; the signature removed. The others
+    /// keep their order. No signature covers another, so the ones that stay verify as before.
+    ///
+    /// There is no way to add a signature to a JWS or to reorder its signatures: sign the
+    /// payload with every signer at once ([`encode_json`]).
+    ///
+    /// # Errors
+    ///
+    /// [`JwsError::InvalidJsonSerialization`] when there is no signature at `index`, or when
+    /// it is the only one: a JWS has at least one signature.
+    pub fn remove_signature(&mut self, index: usize) -> Result<JsonSignature, JwsError> {
+        if index >= self.signatures.len() {
+            return Err(invalid(format!("no signature at index {index}")));
+        }
+        if self.signatures.len() == 1 {
+            return Err(invalid("the only signature of a JWS cannot be removed"));
+        }
+        Ok(self.signatures.remove(index))
     }
 
     /// The JSON object of this serialization.
@@ -294,7 +359,7 @@ fn check_unprotected(protected: &Map<String, Value>, name: &str) -> Result<(), J
         return Err(JwsError::DuplicateHeaderParameter(name.to_owned()));
     }
     if matches!(name, "crit" | "b64") {
-        return Err(invalid_header(format!(
+        return Err(invalid(format!(
             "`{name}` in an unprotected header; it must be integrity-protected"
         )));
     }
@@ -341,34 +406,7 @@ impl JsonSignature {
         unprotected: Map<String, Value>,
         signature: Vec<u8>,
     ) -> Result<Self, JwsError> {
-        let json = base64url::decode(&protected).map_err(|_| JwsError::InvalidBase64Url {
-            part: "protected header",
-        })?;
-        let protected_header = match strict_json::from_slice(&json) {
-            Ok(Value::Object(header)) => header,
-            Ok(_) => return Err(invalid_header("not a JSON object")),
-            Err(e) => {
-                return Err(JwsError::InvalidHeader {
-                    reason: "not JSON with every parameter named once".to_owned(),
-                    source: Some(e),
-                });
-            }
-        };
-        match protected_header.get("alg") {
-            Some(Value::String(_)) => {}
-            Some(other) => return Err(JwsError::UnsupportedAlgorithm(other.to_string())),
-            None => {
-                return Err(invalid_header(
-                    "no `alg` in the protected header; it must be integrity-protected",
-                ));
-            }
-        }
-        if protected_header
-            .get("b64")
-            .is_some_and(|b64| b64 != &Value::Bool(true))
-        {
-            return Err(JwsError::UnencodedPayload);
-        }
+        let protected_header = protected_header(&protected)?;
         for name in unprotected.keys() {
             check_unprotected(&protected_header, name)?;
         }
@@ -410,28 +448,15 @@ impl JsonSignature {
         self.alg_name().parse().ok()
     }
 
-    /// The `kid` of the JOSE Header, when it is a string: the one of the protected header, or
-    /// else of the unprotected header. Only the former is covered by the signature.
-    pub fn kid(&self) -> Option<&str> {
-        self.protected_header
-            .get("kid")
-            .or_else(|| self.unprotected.get("kid"))
-            .and_then(Value::as_str)
+    /// The `kid` of the protected header, when it is a string: the signature covers it.
+    pub fn protected_kid(&self) -> Option<&str> {
+        self.protected_header.get("kid").and_then(Value::as_str)
     }
 
-    /// The JOSE Header of the signature: the union of its protected and its unprotected header
-    /// (RFC 7515 §7.2.1). Which of the two a parameter came from is not kept; ask
-    /// [`protected_header`](Self::protected_header) for what the signature covers.
-    ///
-    /// # Errors
-    ///
-    /// As [`CompactJws::decode`] for a header: [`JwsError::UnsupportedAlgorithm`],
-    /// [`JwsError::UnsupportedCritical`] and [`JwsError::InvalidHeader`]. A signature whose
-    /// header this refuses cannot be verified here; the other signatures of the JWS can.
-    pub fn header(&self) -> Result<JwsHeader, JwsError> {
-        let mut header = self.protected_header.clone();
-        header.extend(self.unprotected.clone());
-        header_from_value(Value::Object(header))
+    /// The `kid` of the unprotected header, when it is a string. No signature covers it:
+    /// whoever handles the JWS can set it. The two headers never both have a `kid`.
+    pub fn unprotected_kid(&self) -> Option<&str> {
+        self.unprotected.get("kid").and_then(Value::as_str)
     }
 
     /// The signature, decoded.
@@ -448,9 +473,27 @@ impl JsonSignature {
         input
     }
 
-    /// The compact serialization of this signature with the payload (RFC 7515 §7.1). The
-    /// unprotected header has no place in it and is left out, a `kid` there included.
-    pub fn to_compact(&self) -> String {
+    /// The compact serialization of this signature with the payload (RFC 7515 §7.1).
+    ///
+    /// # Errors
+    ///
+    /// [`JwsError::InvalidJsonSerialization`] when the signature has an unprotected header:
+    /// the compact serialization has no place for one, and a JWS that names its key in an
+    /// unprotected `kid`, say, would come out without it. [`decode`](Self::decode) gives the
+    /// signed parts either way.
+    pub fn to_compact(&self) -> Result<String, JwsError> {
+        if let Some(name) = self.unprotected.keys().next() {
+            return Err(invalid(format!(
+                "`{name}` in the unprotected header, which the compact serialization cannot \
+                 carry"
+            )));
+        }
+        Ok(self.signed_compact())
+    }
+
+    /// What the signature secures, in the compact serialization: the protected header, the
+    /// payload and the signature. The unprotected header is not part of it.
+    pub(crate) fn signed_compact(&self) -> String {
         format!(
             "{}.{}.{}",
             self.protected,
@@ -459,15 +502,18 @@ impl JsonSignature {
         )
     }
 
-    /// [`to_compact`](Self::to_compact), decoded: what to
-    /// [verify](CompactJws::verify) the signature with.
+    /// What the signature secures as a compact JWS, decoded: what to
+    /// [verify](CompactJws::verify) the signature with. Its
+    /// [header](CompactJws::header) is the protected header; the unprotected header, which no
+    /// signature covers, is not part of it.
     ///
     /// # Errors
     ///
     /// As [`CompactJws::decode`]: the protected header names an algorithm this crate does not
-    /// know, or has `crit`.
+    /// know, or has `crit`. Such a signature cannot be verified here; the other signatures of
+    /// the JWS can.
     pub fn decode(&self) -> Result<CompactJws, JwsError> {
-        CompactJws::decode(&self.to_compact())
+        CompactJws::decode(&self.signed_compact())
     }
 
     /// The members of this signature in either syntax.
@@ -508,24 +554,68 @@ impl FromStr for JsonJws {
 /// There is no `Deserialize`: by the time a deserializer hands over an object, it has already
 /// settled which of two members with one name it returns. Read the text with
 /// [`JsonJws::parse`].
+///
+/// ```compile_fail,E0277
+/// fn deserializes<T: serde::de::DeserializeOwned>() {}
+/// deserializes::<identity_kit::jose::JsonJws>();
+/// ```
 impl Serialize for JsonJws {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.to_value().serialize(serializer)
     }
 }
 
+/// The parameters of the protected header `protected` is the base64url of, checked as
+/// [`JsonJws`] documents.
+fn protected_header(protected: &str) -> Result<Map<String, Value>, JwsError> {
+    let json = base64url::decode(protected).map_err(|_| JwsError::InvalidBase64Url {
+        part: "protected header",
+    })?;
+    let header = match strict_json::from_slice(&json) {
+        Ok(Value::Object(header)) => header,
+        Ok(_) => return Err(invalid_header("not a JSON object")),
+        Err(e) => {
+            return Err(JwsError::InvalidHeader {
+                reason: "not JSON with every parameter named once".to_owned(),
+                source: Some(e),
+            });
+        }
+    };
+    match header.get("alg") {
+        Some(Value::String(_)) => {}
+        Some(other) => return Err(JwsError::UnsupportedAlgorithm(other.to_string())),
+        None => {
+            return Err(invalid_header(
+                "no `alg` in the protected header; it must be integrity-protected",
+            ));
+        }
+    }
+    if header
+        .get("b64")
+        .is_some_and(|b64| b64 != &Value::Bool(true))
+    {
+        return Err(JwsError::UnencodedPayload);
+    }
+    Ok(header)
+}
+
 /// Signs `payload` once with each of `signers` under its header, into the general JWS JSON
 /// Serialization (RFC 7515 §7.2.1). Every header is protected; the signatures have no
-/// unprotected header.
+/// unprotected header. One signer gives the general syntax with one signature too:
+/// [`JsonJws::into_flattened`] makes it the flattened one.
+///
+/// Every header is checked before the first signer is asked to sign, so that a refused call
+/// has used no key.
 ///
 /// # Errors
 ///
 /// [`JwsError::InvalidJsonSerialization`] when `signers` is empty,
 /// [`JwsError::TooManySignatures`] beyond [`JsonJws::MAX_SIGNATURES`],
 /// [`JwsError::AlgorithmMismatch`] when a header's `alg` is not its signer's,
-/// [`JwsError::UnencodedPayload`] for a header with `b64: false`, [`JwsError::InvalidHeader`] for
-/// one that holds a parameter both in a field and under `additional`, and [`JwsError::Signer`]
-/// when a signer fails.
+/// [`JwsError::UnencodedPayload`] for a header with `b64: false`,
+/// [`JwsError::UnsupportedCritical`] for one with `crit`, which this crate would not read
+/// back, [`JwsError::InvalidHeader`] for one that holds a parameter both in a field and under
+/// `additional`, and [`JwsError::Signer`] when a signer fails.
 pub async fn encode_json(
     payload: &[u8],
     signers: &[(&JwsHeader, &dyn Signer)],
@@ -539,8 +629,7 @@ pub async fn encode_json(
             max: JsonJws::MAX_SIGNATURES,
         });
     }
-    let encoded: Arc<str> = base64url::encode(payload).into();
-    let mut signatures = Vec::with_capacity(signers.len());
+    let mut protected = Vec::with_capacity(signers.len());
     for (header, signer) in signers {
         if header.alg != signer.alg() {
             return Err(JwsError::AlgorithmMismatch {
@@ -548,13 +637,22 @@ pub async fn encode_json(
                 signer: signer.alg(),
             });
         }
+        if let Some(crit) = &header.crit {
+            return Err(JwsError::UnsupportedCritical(crit.clone()));
+        }
         // Serializing a header cannot fail: every field is a string, a list, a `Jwk` or a
         // `Value`.
         let header_json = serde_json::to_vec(header).map_err(|e| JwsError::InvalidHeader {
             reason: "not serializable".to_owned(),
             source: Some(e),
         })?;
-        let protected = base64url::encode(&header_json);
+        let encoded = base64url::encode(&header_json);
+        protected_header(&encoded)?;
+        protected.push(encoded);
+    }
+    let encoded: Arc<str> = base64url::encode(payload).into();
+    let mut signatures = Vec::with_capacity(signers.len());
+    for ((_, signer), protected) in signers.iter().zip(protected) {
         let signing_input = format!("{protected}.{encoded}");
         let signature = signer
             .sign(signing_input.as_bytes())

@@ -3,8 +3,9 @@
 //! SD-JWT VC, the Token Status List, VC-JOSE-COSE presentations, the DIF Well Known DID
 //! Configuration and DIF Linked Verifiable Presentation.
 //!
-//! Every constant is the text of the specification's example exactly as published, with a
-//! trailing newline; a compact token is one line, call `trim` before parsing it. The JOSE,
+//! Every constant is the specification's example, equal in value to the published one with the
+//! line breaks removed that the publication adds to fit its page width, and with a trailing
+//! newline; a compact token is one line, call `trim` before parsing it. The JOSE,
 //! DID and W3C VC examples the tests also use are short enough to live inline in the tests,
 //! and are not repeated here.
 //!

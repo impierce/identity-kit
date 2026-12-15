@@ -126,8 +126,10 @@ impl KeyReference {
     }
 
     /// [`candidates`](Self::candidates) for a JOSE Header that is not the header of a compact
-    /// JWS: the one of a signature in the JWS JSON Serialization
-    /// ([`JsonSignature::header`](crate::jose::JsonSignature::header)), say.
+    /// JWS: the protected header of a signature in the JWS JSON Serialization, say, which
+    /// [`JsonSignature::decode`](crate::jose::JsonSignature::decode) gives as the header of
+    /// the compact JWS that signature secures. A parameter of an unprotected header is not
+    /// signed; whoever passes one here decides what it may name.
     ///
     /// # Errors
     ///

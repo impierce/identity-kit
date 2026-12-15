@@ -57,11 +57,14 @@
 //! first two for each signature that counts: with
 //! [`SdJwtValidationOptions::accepted_algorithms`] set, a signature in another algorithm is
 //! ignored, its key never looked up; every other one must validate as the signature of a
-//! compact SD-JWT does, and at least one must. Each signature is reported as a
-//! [`SignatureResult`] (ADR 0013).
+//! compact SD-JWT does, and at least one must. The accepted algorithms say which signatures
+//! count, not that a signature in each of them is there:
+//! [`SdJwtValidationOptions::required_algorithms`] does. No two counting signatures may be
+//! made with one key, and all of them are by one issuer. Each signature is reported as a
+//! [`SignatureResult`] (ADR 0014).
 
+use core::borrow::Borrow;
 use core::time::Duration;
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -73,9 +76,11 @@ use super::{
     Confirmation, SdJwt, SdJwtCredentialV2, SdJwtCredentialV2Error, SdJwtError, SdJwtJson, SdJwtVc,
     SdJwtVcError,
 };
+use crate::cause::quoted;
 use crate::did::Uri;
 use crate::jose::{
-    AcceptedAlgorithms, DefaultVerifier, JsonSignature, Jwk, JwsAlgorithm, JwsHeader, JwsVerifier,
+    AcceptedAlgorithms, DefaultVerifier, JsonSignature, Jwk, JwsAlgorithm, JwsError, JwsHeader,
+    JwsVerifier,
 };
 use crate::resolver::{KeyReference, KeyReferenceError, KeyResolver, KeyRole, resolve_header_key};
 use crate::vc::validation::{
@@ -212,8 +217,31 @@ pub struct SdJwtValidationOptions {
     ///
     /// Of the signatures of a JWS JSON serialized SD-JWT, the list selects the ones that
     /// count: a signature in another algorithm is [ignored](SignatureOutcome::Ignored), not
-    /// refused ([`SdJwtCredentialValidator::validate_json`]).
+    /// refused ([`SdJwtCredentialValidator::validate_json`]). It does not say that a signature
+    /// in each of its algorithms is there: that is
+    /// [`required_algorithms`](Self::required_algorithms).
+    ///
+    /// Without a list, every signature counts, one in an algorithm this build does not know
+    /// included (a newer algorithm, or one whose Cargo feature is off): it cannot be verified,
+    /// so the SD-JWT is refused. A verifier that wants such signatures ignored lists the
+    /// algorithms it accepts; [`JwsAlgorithm::ALL`] is every one this crate knows.
     pub accepted_algorithms: AcceptedAlgorithms,
+    /// The algorithms the SD-JWT must be signed in; none by default. For each of them, one of
+    /// the signatures that count must be in that algorithm, or validation fails with
+    /// [`SdJwtValidationError::MissingSignature`] before a key is looked up. Every signature
+    /// that counts must hold, so the SD-JWT validates only with a signature in each of these
+    /// algorithms that verified.
+    ///
+    /// [`accepted_algorithms`](Self::accepted_algorithms) says which signatures count; this
+    /// says which must be there. Whoever handles a JWS JSON serialized SD-JWT can remove a
+    /// signature, or rewrite the header of one so that it no longer counts, and what is left
+    /// validates under the accepted algorithms alone. A verifier that relies on both the
+    /// ES256 and the ML-DSA-65 signature of a credential requires both here.
+    ///
+    /// A compact SD-JWT has one signature: it is refused when an algorithm other than its own
+    /// is required. A required algorithm that `accepted_algorithms` does not accept is never
+    /// there, since no signature in it counts: every SD-JWT is refused.
+    pub required_algorithms: BTreeSet<JwsAlgorithm>,
 }
 
 impl SdJwtValidationOptions {
@@ -278,6 +306,22 @@ impl SdJwtValidationOptions {
         self.accepted_algorithms = algorithms.into();
         self
     }
+
+    /// These options requiring a signature in each of `algorithms`: an array, a slice or a
+    /// `Vec` of them, or any other sequence; nothing is required when it is empty. The
+    /// algorithms replace the ones set before; they are not added to them. See
+    /// [`required_algorithms`](Self::required_algorithms).
+    #[must_use]
+    pub fn with_required_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = impl Borrow<JwsAlgorithm>>,
+    ) -> Self {
+        self.required_algorithms = algorithms
+            .into_iter()
+            .map(|algorithm| *algorithm.borrow())
+            .collect();
+        self
+    }
 }
 
 /// Why an SD-JWT credential did not validate.
@@ -340,14 +384,57 @@ pub enum SdJwtValidationError {
     },
     /// The signatures of a JWS JSON serialized SD-JWT do not secure it: one that counts
     /// [failed](SignatureOutcome::Failed), or none counts because every one is
-    /// [ignored](SignatureOutcome::Ignored). Holds the result of every signature, in the
-    /// order of the serialization.
-    #[error("{}", signatures_message(.0))]
-    Signatures(Vec<SignatureResult>),
+    /// [ignored](SignatureOutcome::Ignored).
+    ///
+    /// This is about the signatures one by one: its header, its key, the signature itself.
+    /// What is wrong with the SD-JWT whichever signature is looked at (its claims, its
+    /// disclosures, its validity period, its key binding, its status) is reported as the
+    /// error it is, as for a compact SD-JWT, and so is the only signature of an SD-JWT when
+    /// its algorithm is not accepted ([`ValidationError::DisallowedAlgorithm`]).
+    #[error("{}", signatures_message(.results))]
+    Signatures {
+        /// The result of every signature, in the order of the serialization.
+        results: Vec<SignatureResult>,
+        /// Why the first signature that failed did, when one failed.
+        #[source]
+        source: Option<Arc<SdJwtValidationError>>,
+    },
+    /// [`SdJwtValidationOptions::required_algorithms`] lists `algorithm`, and none of the
+    /// signatures that count is in it: the SD-JWT has no such signature, or
+    /// [`SdJwtValidationOptions::accepted_algorithms`] does not accept the algorithm. No key
+    /// was resolved and no signature verified.
+    #[error("no signature in the required algorithm `{algorithm}`")]
+    MissingSignature {
+        /// The required algorithm.
+        algorithm: JwsAlgorithm,
+    },
+    /// Two signatures that count were made with one key: the same entry given twice, or one
+    /// signer under two headers. Each signature that counts stands for a key of the issuer;
+    /// the same key twice adds nothing, and would let one signature pass for several.
+    #[error("signatures {first} and {second} are made with the same key")]
+    RepeatedKey {
+        /// The position of the earlier of the two signatures.
+        first: usize,
+        /// The position of the later one.
+        second: usize,
+    },
+    /// The SD-JWT names no issuer (`iss`), so its issuer is the subject of the certificate a
+    /// signature comes with, and two signatures that count come with certificates of
+    /// different subjects: no one party issued it.
+    #[error(
+        "signatures {first} and {second} are by certificates of different subjects, and the \
+         SD-JWT names no issuer"
+    )]
+    CertificateSubjectMismatch {
+        /// The position of the earlier of the two signatures.
+        first: usize,
+        /// The position of the later one.
+        second: usize,
+    },
     /// A signature of a JWS JSON serialized SD-JWT has an unprotected header parameter other
     /// than `disclosures`, `kb_jwt` and a string `kid` (RFC 9901 §8). No signature covers an
     /// unprotected header, so nothing else is read from one.
-    #[error("unprotected header parameter `{0}` is not accepted")]
+    #[error("unprotected header parameter {} is not accepted", quoted(.0))]
     UnprotectedHeaderParameter(String),
 }
 
@@ -369,8 +456,9 @@ fn signatures_message(results: &[SignatureResult]) -> String {
         more => format!(" ({more} more failed)"),
     };
     format!(
-        "signature {} in `{}` did not validate: {error}{more}",
-        first.index, first.algorithm
+        "signature {} in {} did not validate: {error}{more}",
+        first.index,
+        quoted(&first.algorithm)
     )
 }
 
@@ -386,9 +474,9 @@ pub struct SignatureResult {
     /// The `alg` of its protected header as written, whether or not this crate knows the
     /// algorithm.
     pub algorithm: String,
-    /// The `kid` of its header, protected or unprotected, when there is one. For a signature
-    /// that did not [verify](SignatureOutcome::Verified) this is what the token claims and
-    /// nothing more.
+    /// The `kid` of its protected header, or else of its unprotected one, when there is one.
+    /// For a signature that did not [verify](SignatureOutcome::Verified) this is what the
+    /// token claims and nothing more.
     pub kid: Option<String>,
     /// What validation made of it.
     pub outcome: SignatureOutcome,
@@ -404,10 +492,21 @@ pub enum SignatureOutcome {
     /// The signature is in an algorithm the options do not accept, or one this crate does not
     /// know while the options list algorithms. Nothing of it was checked: its key was not
     /// resolved, it was not verified, and its `typ` and `kid` are whatever the token says.
+    ///
+    /// When it is the first signature, the `disclosures` and the `kb_jwt` are still read
+    /// from its unprotected header, where RFC 9901 §8.3 has them, and the `sd_hash` of the
+    /// key binding JWT is still taken over it: an entry nobody verified. The holder's key
+    /// binding then says that the holder presented this entry, and nothing about who made
+    /// it. What the validated credential says is secured by the signatures that
+    /// [verified](Self::Verified) alone.
     Ignored,
     /// The signature is in an accepted algorithm and did not validate, for the reason given.
     /// The credential is refused.
     Failed(Arc<SdJwtValidationError>),
+    /// The signature is in an accepted algorithm and was not looked at further, since an
+    /// earlier one had failed: its key was not resolved and it was not verified. The
+    /// credential is refused for the failure.
+    NotExamined,
 }
 
 // The source of an error is a `dyn Error`, which is not unwind safe on its own, and a validated
@@ -436,7 +535,8 @@ pub struct ValidatedSdJwtVc {
     /// The credential, with the presented disclosures applied. Of a JWS JSON serialized
     /// SD-JWT, this is the credential as its first verified signature secures it:
     /// `credential.sd_jwt()` is the compact SD-JWT of that signature, without the key binding
-    /// JWT.
+    /// JWT and without what its unprotected header carried: a `kid` that named the key there is
+    /// in [`issuer_key`](Self::issuer_key) and the result of the signature, not in the header.
     pub credential: SdJwtVc,
     /// Where the issuer-signed JWT says its key is: of several signatures, the first that
     /// verified.
@@ -460,7 +560,8 @@ pub struct ValidatedSdJwtCredentialV2 {
     /// The credential, with the presented disclosures applied. Of a JWS JSON serialized
     /// SD-JWT, this is the credential as its first verified signature secures it:
     /// `credential.sd_jwt()` is the compact SD-JWT of that signature, without the key binding
-    /// JWT.
+    /// JWT and without what its unprotected header carried: a `kid` that named the key there is
+    /// in [`issuer_key`](Self::issuer_key) and the result of the signature, not in the header.
     pub credential: SdJwtCredentialV2,
     /// Where the issuer-signed JWT says its key is: of several signatures, the first that
     /// verified.
@@ -543,10 +644,11 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         credential: SdJwtVc,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtVc, SdJwtValidationError> {
-        check_algorithm(credential.header().alg, &options.accepted_algorithms)?;
+        check_only_algorithm(credential.header().alg, options)?;
         // One validation time for the key and the claims.
         let time = options.time.pinned();
-        let issuer_key = self.verify_member(&credential, None, options, time).await?;
+        let header = naming_header(&credential, None, options)?;
+        let (issuer_key, _) = self.verify_member(&credential, &header, time).await?;
         let signatures = vec![SignatureResult::compact(credential.header(), &issuer_key)];
         let (key_binding, holder_key) = self
             .check_vc(&credential, credential.sd_jwt(), options, time)
@@ -564,24 +666,44 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// VC.
     ///
     /// The checks are those of [`validate`](Self::validate), with the second one applied to
-    /// each signature in turn:
+    /// the signatures:
     ///
-    /// - With [`accepted_algorithms`](SdJwtValidationOptions::accepted_algorithms) set, a
-    ///   signature in another algorithm, or in one this crate does not know, is
-    ///   [ignored](SignatureOutcome::Ignored): its key is not resolved and it is not verified.
-    ///   Without the list, every signature counts.
+    /// - [`accepted_algorithms`](SdJwtValidationOptions::accepted_algorithms) says which
+    ///   signatures count. With a list, a signature in another algorithm, or in one this
+    ///   crate does not know, is [ignored](SignatureOutcome::Ignored): its key is not resolved
+    ///   and it is not verified. Without a list, every signature counts, and one in an
+    ///   algorithm this crate does not know fails.
     /// - Every signature that counts must validate as the signature of a compact SD-JWT
     ///   does: its protected header carries the `typ`, its key is found from its `kid` or
     ///   another reference, verifies the signature and belongs to the issuer. Its unprotected
-    ///   header may carry `disclosures`, `kb_jwt` and a `kid`, which names the key when the
-    ///   protected header has none, and nothing else
+    ///   header may carry `disclosures`, `kb_jwt` and a `kid`, which names the key (the
+    ///   protected header then has none), and nothing else
     ///   ([`SdJwtValidationError::UnprotectedHeaderParameter`]).
-    /// - At least one signature must count.
+    /// - At least one signature must count, and
+    ///   [`required_algorithms`](SdJwtValidationOptions::required_algorithms) says which must
+    ///   be there: one that counts in each of those algorithms
+    ///   ([`SdJwtValidationError::MissingSignature`]).
+    /// - No two signatures that count are made with one key
+    ///   ([`SdJwtValidationError::RepeatedKey`]), and all of them are by one party: the issuer
+    ///   `iss` names, to whom every key must belong, or, for an SD-JWT without `iss`, the one
+    ///   subject of the certificates they come with
+    ///   ([`SdJwtValidationError::CertificateSubjectMismatch`]).
     ///
-    /// So a verifier that accepts ES256 only validates the ES256 signature of a credential
-    /// that also carries an ML-DSA one, and a verifier that accepts both requires both to
-    /// hold. The key binding JWT's `sd_hash` is checked against the first signature, whether
-    /// it counts or not ([`SdJwtJson::sd_hash`]).
+    /// The accepted algorithms alone do not say how many signatures hold. A verifier that
+    /// accepts ES256 and ML-DSA-65 validates whichever of the two signatures the SD-JWT
+    /// carries, and an SD-JWT from which one of them was removed on the way validates with
+    /// the other. A verifier for which both must hold requires both. One that accepts ES256
+    /// only validates the ES256 signature of a credential that also carries an ML-DSA one.
+    ///
+    /// What needs no key is checked for every signature that counts before the first key is
+    /// looked up. The keys are then resolved and the signatures verified in the order of the
+    /// serialization, up to the first that fails: the ones after it are
+    /// [not examined](SignatureOutcome::NotExamined), so a refused SD-JWT costs at most one
+    /// failed lookup.
+    ///
+    /// The key binding JWT's `sd_hash` is checked against the first signature, whether it
+    /// counts or not ([`SdJwtJson::sd_hash`]), and the disclosures come from its unprotected
+    /// header.
     ///
     /// Nothing is concluded from an ignored signature. No verified signature covers its
     /// header, so anyone who handles the token can attach one, with whatever `kid`; checking
@@ -591,7 +713,12 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// # Errors
     ///
     /// [`SdJwtValidationError::Signatures`], with the result of every signature, when one that
-    /// counts fails or none counts; otherwise as [`validate`](Self::validate).
+    /// counts fails or none of several counts. The errors named above, and
+    /// [`ValidationError::DisallowedAlgorithm`] for the only signature of an SD-JWT in an
+    /// algorithm that is not accepted, as for a compact SD-JWT. Otherwise as
+    /// [`validate`](Self::validate): what is wrong with the claims, the disclosures, the
+    /// validity period, the key binding or the status is the same error for either
+    /// serialization.
     pub async fn validate_json(
         &self,
         sd_jwt: &SdJwtJson,
@@ -694,8 +821,8 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     ///
     /// # Errors
     ///
-    /// [`SdJwtValidationError::Signatures`], with the result of every signature, when one that
-    /// counts fails or none counts; otherwise as [`validate_v2`](Self::validate_v2).
+    /// As [`validate_json`](Self::validate_json) for the signatures; otherwise as
+    /// [`validate_v2`](Self::validate_v2).
     pub async fn validate_json_v2(
         &self,
         sd_jwt: &SdJwtJson,
@@ -762,10 +889,11 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         credential: SdJwtCredentialV2,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtCredentialV2, SdJwtValidationError> {
-        check_algorithm(credential.header().alg, &options.accepted_algorithms)?;
+        check_only_algorithm(credential.header().alg, options)?;
         // One validation time for the key and the claims.
         let time = options.time.pinned();
-        let issuer_key = self.verify_member(&credential, None, options, time).await?;
+        let header = naming_header(&credential, None, options)?;
+        let (issuer_key, _) = self.verify_member(&credential, &header, time).await?;
         let signatures = vec![SignatureResult::compact(credential.header(), &issuer_key)];
         let (key_binding, holder_key) = self
             .check_v2(&credential, credential.sd_jwt(), options, time)
@@ -788,103 +916,86 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         options: &SdJwtValidationOptions,
         time: TimeOptions,
     ) -> Result<(C, KeyReference, Vec<SignatureResult>), SdJwtValidationError> {
-        let mut results = Vec::with_capacity(sd_jwt.signatures().len());
-        let mut verified = None;
-        for (index, signature) in sd_jwt.signatures().iter().enumerate() {
-            let counts = match signature.alg() {
-                Some(alg) => options.accepted_algorithms.accepts(alg),
-                // Without a list every signature counts, and one in an unknown algorithm
-                // fails for it.
-                None => !options.accepted_algorithms.is_restricted(),
-            };
-            let outcome = if counts {
-                match self
-                    .json_signature::<C>(sd_jwt, signature, options, time)
-                    .await
-                {
-                    Ok((credential, issuer_key)) => {
-                        verified.get_or_insert((credential, issuer_key.clone()));
-                        SignatureOutcome::Verified(issuer_key)
+        let signatures = sd_jwt.signatures();
+        let read = read_signatures::<C>(sd_jwt, options)?;
+        // A signature that has failed already ends validation before any key is looked up.
+        let mut stopped = read.iter().any(|read| matches!(read, Read::Failed(_)));
+
+        let mut results = Vec::with_capacity(signatures.len());
+        let mut verified: Vec<(usize, C, KeyReference, Jwk)> = Vec::new();
+        for (index, (signature, read)) in signatures.iter().zip(read).enumerate() {
+            let outcome = match read {
+                Read::Ignored => SignatureOutcome::Ignored,
+                Read::Failed(error) => SignatureOutcome::Failed(error),
+                Read::Member(_) if stopped => SignatureOutcome::NotExamined,
+                Read::Member(member) => {
+                    let (credential, header) = *member;
+                    match self.verify_member(&credential, &header, time).await {
+                        Ok((issuer_key, key)) => {
+                            if let Some((first, ..)) =
+                                verified.iter().find(|(.., other)| same_key(other, &key))
+                            {
+                                return Err(SdJwtValidationError::RepeatedKey {
+                                    first: *first,
+                                    second: index,
+                                });
+                            }
+                            // Every key belongs to the issuer `iss` names. Without `iss`,
+                            // the issuer is the subject of a certificate: one subject.
+                            if credential.issuer().is_none()
+                                && let Some((first, _, other, _)) = verified.first()
+                                && !same_subject(other, &issuer_key)
+                            {
+                                return Err(SdJwtValidationError::CertificateSubjectMismatch {
+                                    first: *first,
+                                    second: index,
+                                });
+                            }
+                            verified.push((index, credential, issuer_key.clone(), key));
+                            SignatureOutcome::Verified(issuer_key)
+                        }
+                        Err(error) => {
+                            stopped = true;
+                            SignatureOutcome::Failed(Arc::new(error))
+                        }
                     }
-                    Err(error) => SignatureOutcome::Failed(Arc::new(error)),
                 }
-            } else {
-                SignatureOutcome::Ignored
             };
             results.push(SignatureResult {
                 index,
                 algorithm: signature.alg_name().to_owned(),
-                kid: signature.kid().map(str::to_owned),
+                kid: signature
+                    .protected_kid()
+                    .or_else(|| signature.unprotected_kid())
+                    .map(str::to_owned),
                 outcome,
             });
         }
-        let failed = results
-            .iter()
-            .any(|result| matches!(result.outcome, SignatureOutcome::Failed(_)));
-        match verified {
-            Some((credential, issuer_key)) if !failed => Ok((credential, issuer_key, results)),
-            _ => Err(SdJwtValidationError::Signatures(results)),
-        }
-    }
-
-    /// Validates `signature`, one of `sd_jwt`'s that counts, as the signature of a compact
-    /// SD-JWT: the credential it secures, and where its key is.
-    async fn json_signature<C: Member + Sync>(
-        &self,
-        sd_jwt: &SdJwtJson,
-        signature: &JsonSignature,
-        options: &SdJwtValidationOptions,
-        time: TimeOptions,
-    ) -> Result<(C, KeyReference), SdJwtValidationError> {
-        let mut kid = None;
-        for (name, value) in signature.unprotected_header() {
-            match (name.as_str(), value) {
-                (SdJwtJson::DISCLOSURES | SdJwtJson::KB_JWT, _) => {}
-                ("kid", Value::String(value)) => kid = Some(value.as_str()),
-                _ => {
-                    return Err(SdJwtValidationError::UnprotectedHeaderParameter(
-                        name.clone(),
-                    ));
-                }
+        match verified.into_iter().next() {
+            Some((_, credential, issuer_key, _)) if !stopped => {
+                Ok((credential, issuer_key, results))
+            }
+            _ => {
+                let source = results.iter().find_map(|result| match &result.outcome {
+                    SignatureOutcome::Failed(error) => Some(Arc::clone(error)),
+                    _ => None,
+                });
+                Err(SdJwtValidationError::Signatures { results, source })
             }
         }
-        let member = sd_jwt.member(signature).map_err(|error| match error {
-            // An algorithm this crate does not know, or `crit`.
-            SdJwtError::Jws(error) => ValidationError::from(error).into(),
-            error => SdJwtValidationError::Credential(error.into()),
-        })?;
-        let credential = C::read(member, options)?;
-        let issuer_key = self.verify_member(&credential, kid, options, time).await?;
-        Ok((credential, issuer_key))
     }
 
-    /// Step 2 for one signature, `credential` being the compact SD-JWT it secures: resolves
-    /// the key its header names for [`KeyRole::Issuer`] at `time`, verifies the signature and
-    /// checks that the key belongs to the issuer; the reference of the key.
-    ///
-    /// `kid` is the `kid` of the unprotected header a signature in the JWS JSON
-    /// Serialization may have. It names the key when the protected header has no `kid`; the
-    /// two headers never both have one.
+    /// Step 2 for one signature, `credential` being the compact SD-JWT it secures and `header`
+    /// its [`naming_header`]: resolves the key the header names for [`KeyRole::Issuer`] at
+    /// `time`, verifies the signature and checks that the key belongs to the issuer; the
+    /// reference of the key, and the key.
     async fn verify_member<C: Member + Sync>(
         &self,
         credential: &C,
-        kid: Option<&str>,
-        options: &SdJwtValidationOptions,
+        header: &JwsHeader,
         time: TimeOptions,
-    ) -> Result<KeyReference, SdJwtValidationError> {
-        credential.check_header(options)?;
-        let mut header = Cow::Borrowed(credential.protected_header());
-        if let Some(kid) = kid
-            && header.kid.is_none()
-        {
-            header.to_mut().kid = Some(kid.to_owned());
-        }
+    ) -> Result<(KeyReference, Jwk), SdJwtValidationError> {
         let issuer = credential.issuer();
-        // Only a certificate chain identifies an issuer without `iss`: anything else fails
-        // here, before a key is looked for.
-        if issuer.is_none() && !header.additional.contains_key("x5c") {
-            return Err(ValidationError::from(CredentialError::MissingClaim("iss")).into());
-        }
         let jws = credential
             .sd_jwt()
             .jwt()
@@ -892,7 +1003,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
             .map_err(ValidationError::from)?;
         let (reference, key) = resolve_header_key(
             &self.resolver,
-            &header,
+            header,
             issuer,
             KeyRole::Issuer,
             time.now().unix_seconds(),
@@ -902,7 +1013,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         jws.verify(&self.verifier, &key)
             .map_err(ValidationError::from)?;
         check_issuer(issuer, &reference, &key)?;
-        Ok(reference)
+        Ok((reference, key))
     }
 
     /// The holder's key `cnf` names: `cnf.jwk` as it is, since the issuer signed it, or the
@@ -1092,6 +1203,11 @@ trait Member: Sized {
     /// Step 1: the credential `sd_jwt` holds.
     fn read(sd_jwt: SdJwt, options: &SdJwtValidationOptions) -> Result<Self, SdJwtValidationError>;
 
+    /// Whether `error`, which [`read`](Self::read) gave, is about the protected header the
+    /// credential was read under, and not about the payload and the disclosures, which
+    /// every signature of a JWS JSON serialized SD-JWT shares.
+    fn is_of_header(error: &SdJwtValidationError) -> bool;
+
     /// What the options ask of the protected header beyond step 1.
     fn check_header(&self, options: &SdJwtValidationOptions) -> Result<(), SdJwtValidationError>;
 
@@ -1108,6 +1224,18 @@ trait Member: Sized {
 impl Member for SdJwtVc {
     fn read(sd_jwt: SdJwt, _: &SdJwtValidationOptions) -> Result<Self, SdJwtValidationError> {
         Ok(Self::from_sd_jwt(sd_jwt)?)
+    }
+
+    fn is_of_header(error: &SdJwtValidationError) -> bool {
+        // `VcdmPayload` is about the payload under the pre-standard `typ`.
+        matches!(
+            error,
+            SdJwtValidationError::Credential(
+                SdJwtVcError::MissingTyp
+                    | SdJwtVcError::UnexpectedTyp(_)
+                    | SdJwtVcError::VcdmPayload
+            )
+        )
     }
 
     fn check_header(&self, options: &SdJwtValidationOptions) -> Result<(), SdJwtValidationError> {
@@ -1135,6 +1263,13 @@ impl Member for SdJwtCredentialV2 {
         Ok(Self::from_sd_jwt_with(sd_jwt, &options.additional_typ)?)
     }
 
+    fn is_of_header(error: &SdJwtValidationError) -> bool {
+        matches!(
+            error,
+            SdJwtValidationError::CredentialV2(SdJwtCredentialV2Error::UnexpectedTyp(_))
+        )
+    }
+
     fn check_header(&self, _: &SdJwtValidationOptions) -> Result<(), SdJwtValidationError> {
         Ok(())
     }
@@ -1152,17 +1287,224 @@ impl Member for SdJwtCredentialV2 {
     }
 }
 
-/// Holds the algorithm of the issuer-signed JWT of `sd_jwt` to the list of `options`, on its
+/// Holds the algorithm of the issuer-signed JWT of `sd_jwt` to the lists of `options`, on its
 /// header alone: before the `typ` is looked at and the disclosures are processed.
 pub(crate) fn check_issuer_signed_algorithm(
     sd_jwt: &SdJwt,
     options: &SdJwtValidationOptions,
-) -> Result<(), ValidationError> {
+) -> Result<(), SdJwtValidationError> {
     // A header that does not decode is reported by the parsing that follows.
     match sd_jwt.jwt().decode() {
-        Ok(jws) => check_algorithm(jws.alg(), &options.accepted_algorithms),
+        Ok(jws) => check_only_algorithm(jws.alg(), options),
         Err(_) => Ok(()),
     }
+}
+
+/// Holds `alg`, the algorithm of the only signature of an SD-JWT, to the lists of `options`:
+/// it is accepted, and no other algorithm is required.
+fn check_only_algorithm(
+    alg: JwsAlgorithm,
+    options: &SdJwtValidationOptions,
+) -> Result<(), SdJwtValidationError> {
+    check_algorithm(alg, &options.accepted_algorithms)?;
+    check_required([alg], options)
+}
+
+/// Checks that each algorithm `options` require is among `counting`, the algorithms of the
+/// signatures that count.
+fn check_required(
+    counting: impl IntoIterator<Item = JwsAlgorithm>,
+    options: &SdJwtValidationOptions,
+) -> Result<(), SdJwtValidationError> {
+    if options.required_algorithms.is_empty() {
+        return Ok(());
+    }
+    let counting: BTreeSet<JwsAlgorithm> = counting.into_iter().collect();
+    match options.required_algorithms.difference(&counting).next() {
+        Some(algorithm) => Err(SdJwtValidationError::MissingSignature {
+            algorithm: *algorithm,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// What reading one signature of a JWS JSON serialized SD-JWT came to, before any key is
+/// looked up.
+enum Read<C> {
+    /// The signature does not count.
+    Ignored,
+    /// The signature counts and has failed.
+    Failed(Arc<SdJwtValidationError>),
+    /// The credential as the signature secures it, and the header that names its key.
+    Member(Box<(C, JwsHeader)>),
+}
+
+/// Why [`read_member`] did not read a credential.
+enum Refused {
+    /// For the signature read: its headers.
+    Signature(SdJwtValidationError),
+    /// For what every signature of the SD-JWT shares: the payload and the disclosures.
+    SdJwt(SdJwtValidationError),
+}
+
+/// Steps 1 and 2 for the signatures of `sd_jwt` as far as they need no key: which signatures
+/// count, that the required ones are there, and each one that counts read.
+fn read_signatures<C: Member>(
+    sd_jwt: &SdJwtJson,
+    options: &SdJwtValidationOptions,
+) -> Result<Vec<Read<C>>, SdJwtValidationError> {
+    let signatures = sd_jwt.signatures();
+    let counts = |signature: &JsonSignature| match signature.alg() {
+        Some(alg) => options.accepted_algorithms.accepts(alg),
+        // Without a list every signature counts, and one in an unknown algorithm fails
+        // for it.
+        None => !options.accepted_algorithms.is_restricted(),
+    };
+    // The only signature of an SD-JWT is refused for its algorithm as the signature of a
+    // compact SD-JWT is.
+    if let [only] = signatures
+        && !counts(only)
+    {
+        return Err(match only.alg() {
+            Some(alg) => ValidationError::DisallowedAlgorithm(alg),
+            None => JwsError::UnsupportedAlgorithm(only.alg_name().to_owned()).into(),
+        }
+        .into());
+    }
+    check_required(
+        signatures
+            .iter()
+            .filter(|signature| counts(signature))
+            .filter_map(JsonSignature::alg),
+        options,
+    )?;
+    // Two signatures under one protected header and one `kid` name one key.
+    let counting = || {
+        signatures
+            .iter()
+            .enumerate()
+            .filter(|(_, signature)| counts(signature))
+    };
+    for (second, signature) in counting() {
+        let same_header = |(_, other): &(usize, &JsonSignature)| {
+            other.protected() == signature.protected()
+                && other.unprotected_kid() == signature.unprotected_kid()
+        };
+        if let Some((first, _)) = counting()
+            .take_while(|(i, _)| *i < second)
+            .find(same_header)
+        {
+            return Err(SdJwtValidationError::RepeatedKey { first, second });
+        }
+    }
+
+    // What needs no key, for every signature that counts.
+    let mut read = Vec::with_capacity(signatures.len());
+    for signature in signatures {
+        read.push(if counts(signature) {
+            match read_member::<C>(sd_jwt, signature, options) {
+                Ok(member) => Read::Member(Box::new(member)),
+                Err(Refused::Signature(error)) => Read::Failed(Arc::new(error)),
+                Err(Refused::SdJwt(error)) => return Err(error),
+            }
+        } else {
+            Read::Ignored
+        });
+    }
+    Ok(read)
+}
+
+/// Step 1 for `signature`, one of `sd_jwt`'s that counts, and what of step 2 needs no key: the
+/// credential it secures, read from its compact SD-JWT, and the header that names its key.
+fn read_member<C: Member>(
+    sd_jwt: &SdJwtJson,
+    signature: &JsonSignature,
+    options: &SdJwtValidationOptions,
+) -> Result<(C, JwsHeader), Refused> {
+    let mut kid = None;
+    for (name, value) in signature.unprotected_header() {
+        match (name.as_str(), value) {
+            (SdJwtJson::DISCLOSURES | SdJwtJson::KB_JWT, _) => {}
+            ("kid", Value::String(value)) => kid = Some(value.as_str()),
+            _ => {
+                return Err(Refused::Signature(
+                    SdJwtValidationError::UnprotectedHeaderParameter(name.clone()),
+                ));
+            }
+        }
+    }
+    let member = sd_jwt.member(signature).map_err(|error| {
+        Refused::Signature(match error {
+            // An algorithm this crate does not know, or `crit`.
+            SdJwtError::Jws(error) => ValidationError::from(error).into(),
+            error => SdJwtValidationError::Credential(error.into()),
+        })
+    })?;
+    let credential = C::read(member, options).map_err(|error| {
+        if C::is_of_header(&error) {
+            Refused::Signature(error)
+        } else {
+            Refused::SdJwt(error)
+        }
+    })?;
+    let header = naming_header(&credential, kid, options).map_err(Refused::Signature)?;
+    Ok((credential, header))
+}
+
+/// What of step 2 needs no key, for the signature that secures `credential`: the checks of
+/// its protected header the options ask for, and the header that names its key.
+///
+/// `kid` is the `kid` of the unprotected header a signature in the JWS JSON Serialization
+/// may have. It names the key in place of a `kid` of the protected header; the two headers
+/// never both have one ([`JsonJws`](crate::jose::JsonJws)).
+fn naming_header<C: Member>(
+    credential: &C,
+    kid: Option<&str>,
+    options: &SdJwtValidationOptions,
+) -> Result<JwsHeader, SdJwtValidationError> {
+    credential.check_header(options)?;
+    let mut header = credential.protected_header().clone();
+    if let Some(kid) = kid {
+        header.kid = Some(kid.to_owned());
+    }
+    // Only a certificate chain identifies an issuer without `iss`: anything else fails here,
+    // before a key is looked for.
+    if credential.issuer().is_none() && !header.additional.contains_key("x5c") {
+        return Err(ValidationError::from(CredentialError::MissingClaim("iss")).into());
+    }
+    Ok(header)
+}
+
+/// Whether `a` and `b` are one public key: by their thumbprints (RFC 7638), which leave out
+/// what does not make the key.
+fn same_key(a: &Jwk, b: &Jwk) -> bool {
+    match (a.thumbprint_sha256(), b.thumbprint_sha256()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.public() == b.public(),
+    }
+}
+
+/// Whether the certificates `a` and `b` start with, two `x5c` chains, have one subject
+/// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)).
+#[cfg(feature = "x509")]
+fn same_subject(a: &KeyReference, b: &KeyReference) -> bool {
+    let leaf = |reference: &KeyReference| match reference {
+        KeyReference::X509Chain(chain) => chain
+            .first()
+            .and_then(|leaf| crate::resolver::X509Certificate::from_der(leaf).ok()),
+        _ => None,
+    };
+    match (leaf(a), leaf(b)) {
+        (Some(a), Some(b)) => a.same_subject(&b),
+        _ => false,
+    }
+}
+
+/// Without the `x509` feature no key binds to an SD-JWT that names no issuer
+/// ([`KeyReference::binds_to`]), so no two signatures of one verify.
+#[cfg(not(feature = "x509"))]
+fn same_subject(_: &KeyReference, _: &KeyReference) -> bool {
+    false
 }
 
 /// Checks that `key`, which `reference` resolved to, belongs to `issuer`, the `iss` of the

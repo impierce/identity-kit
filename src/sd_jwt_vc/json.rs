@@ -35,21 +35,95 @@ use crate::vc::Jwt;
 /// The `sd_hash` of the key binding JWT is taken over the compact SD-JWT of the *first*
 /// signature: its protected header, the payload, its signature, and the disclosures (§8.1).
 /// The other signatures, and every unprotected header parameter but `disclosures`, are not
-/// covered. So a holder's key binding JWT stays valid when further signatures are appended or
-/// removed, and not when the first signature is replaced or the signatures are reordered.
+/// covered. So a holder's key binding JWT stays valid when signatures after the first are
+/// removed, added or exchanged with one another, and not when the first signature is replaced,
+/// removed or moved from the first place: of the order of the signatures, it binds the first
+/// position and nothing else.
 ///
 /// # What `parse` refuses
 ///
 /// What [`JsonJws::parse`] refuses, and:
 ///
-/// - `disclosures` or `kb_jwt` in an unprotected header that is not the first (§8.3), or in a
-///   protected header.
+/// - `disclosures` or `kb_jwt` anywhere but in the first unprotected header (§8.3): in a
+///   later unprotected header, in a protected header, or as a member of the JWS or of a
+///   signature next to `header`. Earlier drafts of the specification had the two as members
+///   of the JWS; read leniently, such an SD-JWT would be one that discloses nothing.
 /// - A `disclosures` that is not an array of disclosures, each given once; a `kb_jwt` that is
-///   not a compact JWS.
+///   not a compact JWS this crate can decode, one signed in an algorithm it does not know
+///   included.
+///
+/// An SD-JWT without `disclosures` is one with none. This type always writes the parameter,
+/// as an empty array when there is nothing to disclose (§8.1 has it in every SD-JWT).
 ///
 /// Other unprotected header parameters are kept and not interpreted here. The RFC's own
 /// example names the key of each signature in an unprotected `kid`; the validator accepts
 /// that one and no other.
+///
+/// # Examples
+///
+/// An issuer signs one credential with two keys, and a verifier for which both signatures
+/// must be there validates it:
+///
+/// ```
+/// # #[cfg(feature = "in-memory")]
+/// # tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+/// use identity_kit::did::DidDocument;
+/// use identity_kit::jose::{DefaultVerifier, JwsAlgorithm, KeyType};
+/// use identity_kit::keys::{InMemoryKeyStore, KeySigner, KeySpec, KeyStore};
+/// use identity_kit::resolver::DocumentKeyResolver;
+/// use identity_kit::sd_jwt_vc::validation::SdJwtValidationOptions;
+/// use identity_kit::sd_jwt_vc::{SdJwtCredentialValidator, SdJwtJson, SdJwtVcBuilder};
+///
+/// // The issuer's keys, each a verification method of its DID document.
+/// let store = InMemoryKeyStore::new();
+/// let key = store.generate(KeySpec::new(KeyType::P256, JwsAlgorithm::ES256)).await?;
+/// let es256 = KeySigner::new(&store, key, JwsAlgorithm::ES256)
+///     .await?
+///     .with_kid("did:web:issuer.example#es256");
+/// let key = store.generate(KeySpec::new(KeyType::Ed25519, JwsAlgorithm::EdDSA)).await?;
+/// let eddsa = KeySigner::new(&store, key, JwsAlgorithm::EdDSA)
+///     .await?
+///     .with_kid("did:web:issuer.example#eddsa");
+/// let document: DidDocument = serde_json::from_value(serde_json::json!({
+///     "id": "did:web:issuer.example",
+///     "verificationMethod": [{
+///         "id": "did:web:issuer.example#es256",
+///         "type": "JsonWebKey",
+///         "controller": "did:web:issuer.example",
+///         "publicKeyJwk": es256.public_jwk()
+///     }, {
+///         "id": "did:web:issuer.example#eddsa",
+///         "type": "JsonWebKey",
+///         "controller": "did:web:issuer.example",
+///         "publicKeyJwk": eddsa.public_jwk()
+///     }],
+///     "assertionMethod": ["did:web:issuer.example#es256", "did:web:issuer.example#eddsa"]
+/// }))?;
+///
+/// // One credential, signed once with each key.
+/// let issued = SdJwtVcBuilder::new("https://credentials.example.com/identity_credential")
+///     .with_issuer("did:web:issuer.example")
+///     .with_claim("given_name", "Erika")
+///     .conceal(["given_name"])
+///     .sign_json(&[&es256, &eddsa])
+///     .await?;
+/// assert_eq!(issued.signatures().len(), 2);
+///
+/// // The text that travels, read again.
+/// let received = SdJwtJson::parse(&issued.to_string())?;
+///
+/// // Both signatures must be there, and both must hold.
+/// let validator =
+///     SdJwtCredentialValidator::new(DocumentKeyResolver::new(document), DefaultVerifier);
+/// let options = SdJwtValidationOptions::new()
+///     .with_required_algorithms([JwsAlgorithm::ES256, JwsAlgorithm::EdDSA]);
+/// let validated = validator.validate_json(&received, &options).await?;
+/// assert_eq!(validated.signatures.len(), 2);
+/// assert_eq!(validated.credential.payload()["given_name"], "Erika");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct SdJwtJson {
     // The first unprotected header of `jws` always carries `disclosures` and `kb_jwt` as the
@@ -68,18 +142,34 @@ impl SdJwtJson {
 
     /// Parses a JWS JSON serialized SD-JWT, general or flattened, without verifying anything.
     ///
+    /// The key binding JWT is decoded here, as [`Jwt::new`] decodes any compact JWS, while a
+    /// signature over the payload is decoded only when it is validated. So an SD-JWT whose
+    /// `kb_jwt` is signed in an algorithm this crate does not know does not parse, and one
+    /// with a signature in such an algorithm does.
+    ///
     /// # Errors
     ///
     /// [`SdJwtError::Jws`] for what [`JsonJws::parse`] refuses and for a `kb_jwt` that is not a
-    /// compact JWS, [`SdJwtError::Format`] for a misplaced or malformed `disclosures` or
-    /// `kb_jwt`, and [`SdJwtError::InvalidDisclosure`] or [`SdJwtError::DuplicateDisclosure`]
-    /// for the disclosures.
+    /// compact JWS this crate can decode, [`SdJwtError::Format`] for a misplaced or malformed
+    /// `disclosures` or `kb_jwt`, and [`SdJwtError::InvalidDisclosure`] or
+    /// [`SdJwtError::DuplicateDisclosure`] for the disclosures.
     pub fn parse(json: &str) -> Result<Self, SdJwtError> {
-        Self::from_jws(JsonJws::parse(json)?)
+        let (jws, misplaced) = JsonJws::parse_noting(json, &[Self::DISCLOSURES, Self::KB_JWT])?;
+        if let Some(name) = misplaced {
+            return Err(SdJwtError::Format(format!(
+                "`{name}` is a member of the JWS or of a signature; it is a parameter of the \
+                 first unprotected header (`header`)"
+            )));
+        }
+        Self::from_jws(jws)
     }
 
     /// The SD-JWT `jws` is, its disclosures and key binding JWT read from the first unprotected
     /// header.
+    ///
+    /// A [`JsonJws`] does not keep the members it does not know, so this function cannot see
+    /// a `disclosures` or `kb_jwt` that stood outside the unprotected header in the text
+    /// `jws` was parsed from; [`parse`](Self::parse) refuses that text.
     ///
     /// # Errors
     ///
@@ -141,16 +231,15 @@ impl SdJwtJson {
         Ok(sd_jwt)
     }
 
-    /// Writes the disclosures and the key binding JWT into the first unprotected header.
+    /// Writes the disclosures and the key binding JWT into the first unprotected header:
+    /// `disclosures` always, as an empty array when there are none.
     fn sync(&mut self) {
-        let disclosures = (!self.disclosures.is_empty()).then(|| {
-            Value::Array(
-                self.disclosures
-                    .iter()
-                    .map(|disclosure| Value::String(disclosure.as_str().to_owned()))
-                    .collect(),
-            )
-        });
+        let disclosures = Some(Value::Array(
+            self.disclosures
+                .iter()
+                .map(|disclosure| Value::String(disclosure.as_str().to_owned()))
+                .collect(),
+        ));
         let key_binding = self
             .key_binding
             .as_ref()
@@ -196,12 +285,16 @@ impl SdJwtJson {
     /// its `sd_hash` covers (RFC 9901 §8.1); the compact SD-JWT of another signature has
     /// none.
     ///
+    /// An unprotected header parameter besides `disclosures` and `kb_jwt` is refused, as
+    /// [`JsonSignature::to_compact`] refuses any: the compact serialization has no place for
+    /// one, and an SD-JWT that names its key in an unprotected `kid` would come out naming
+    /// none.
+    ///
     /// # Errors
     ///
     /// [`SdJwtError::Format`] when there is no signature at `index`, or when its unprotected
-    /// header has a parameter besides `disclosures` and `kb_jwt`, a `kid` say, which the
-    /// compact serialization has no place for. [`SdJwtError::Jws`] when the signature is in an
-    /// algorithm this crate does not know, or its header has `crit`.
+    /// header has a parameter besides `disclosures` and `kb_jwt`. [`SdJwtError::Jws`] when the
+    /// signature is in an algorithm this crate does not know, or its header has `crit`.
     pub fn to_compact(&self, index: usize) -> Result<SdJwt, SdJwtError> {
         let signature = self
             .jws
@@ -228,7 +321,7 @@ impl SdJwtJson {
     /// The compact SD-JWT of `signature`, one of this SD-JWT's, without what its unprotected
     /// header carries and without key binding JWT.
     pub(super) fn member(&self, signature: &JsonSignature) -> Result<SdJwt, SdJwtError> {
-        let jwt = Jwt::new(signature.to_compact())?;
+        let jwt = Jwt::new(signature.signed_compact())?;
         Ok(SdJwt::new(jwt, self.disclosures.clone()))
     }
 
@@ -267,6 +360,43 @@ impl SdJwtJson {
         self.key_binding = None;
         self.sync();
         self
+    }
+
+    /// Removes the signature at `index`; the others keep their order, and the disclosures and
+    /// the key binding JWT stay in the first unprotected header.
+    ///
+    /// A holder does this to hand a verifier only the signatures it validates, and an
+    /// intermediary can do it to any SD-JWT: see
+    /// [`SdJwtValidationOptions::required_algorithms`](super::validation::SdJwtValidationOptions::required_algorithms)
+    /// for a verifier that needs a signature to be there. There is no way to add a signature
+    /// or to reorder the signatures: only the issuer signs, every signature at once
+    /// ([`SdJwtBuilder::sign_json`](super::SdJwtBuilder::sign_json)).
+    ///
+    /// # Errors
+    ///
+    /// [`SdJwtError::Format`] when there is no signature at `index`, when it is the only one,
+    /// or when it is the first and there is a key binding JWT, whose `sd_hash` covers the
+    /// first signature: remove the key binding JWT first
+    /// ([`without_key_binding`](Self::without_key_binding)), and sign a new one after.
+    pub fn remove_signature(&mut self, index: usize) -> Result<(), SdJwtError> {
+        if index == 0 && self.key_binding.is_some() {
+            return Err(SdJwtError::Format(
+                "the key binding JWT covers the first signature, which cannot be removed \
+                 from under it"
+                    .to_owned(),
+            ));
+        }
+        let mut jws = self.jws.clone();
+        jws.remove_signature(index).map_err(|error| match error {
+            crate::jose::JwsError::InvalidJsonSerialization { reason, .. } => {
+                SdJwtError::Format(reason)
+            }
+            error => SdJwtError::Jws(error),
+        })?;
+        self.jws = jws;
+        // With the first signature went the first unprotected header.
+        self.sync();
+        Ok(())
     }
 
     /// This SD-JWT in the general syntax (RFC 9901 §8.3).
@@ -311,11 +441,12 @@ impl SdJwtJson {
         hash_algorithm(&self.payload()?)
     }
 
-    /// What the `sd_hash` of a key binding JWT is taken over (RFC 9901 §8.1): the compact
-    /// serialization of the first signature with the payload, and the disclosures, each
-    /// followed by `~`.
-    pub fn to_string_without_key_binding(&self) -> String {
-        let mut s = self.jws.first_signature().to_compact();
+    /// What the `sd_hash` of a key binding JWT is taken over (RFC 9901 §8.1), which is text in
+    /// the compact serialization and not in this one: the compact JWS of the first signature
+    /// with the payload, and the disclosures, each followed by `~`. An unprotected header
+    /// parameter besides `disclosures` has no place in it.
+    pub fn to_compact_string_without_key_binding(&self) -> String {
+        let mut s = self.jws.first_signature().signed_compact();
         s.push('~');
         for disclosure in &self.disclosures {
             s.push_str(disclosure.as_str());
@@ -328,7 +459,7 @@ impl SdJwtJson {
     /// [the type documentation](Self#the-key-binding-jwt-covers-the-first-signature) for what
     /// it covers.
     pub fn sd_hash(&self, alg: HashAlgorithm) -> String {
-        alg.digest(self.to_string_without_key_binding().as_bytes())
+        alg.digest(self.to_compact_string_without_key_binding().as_bytes())
     }
 
     /// The payload with the disclosures matched to its digests (RFC 9901 §7.1), as
@@ -421,6 +552,11 @@ impl FromStr for SdJwtJson {
 
 /// Serializes as the JSON object of the serialization, to embed it in another document. There
 /// is no `Deserialize`, as for [`JsonJws`]: read the text with [`SdJwtJson::parse`].
+///
+/// ```compile_fail,E0277
+/// fn deserializes<T: serde::de::DeserializeOwned>() {}
+/// deserializes::<identity_kit::sd_jwt_vc::SdJwtJson>();
+/// ```
 impl Serialize for SdJwtJson {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.jws.serialize(serializer)

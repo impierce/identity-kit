@@ -6,13 +6,15 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use identity_kit::claim_path;
 use identity_kit::jose::{
-    DefaultVerifier, JsonJws, JsonSignature, Jwk, JwsAlgorithm, JwsError, JwsHeader,
-    VerificationError,
+    DefaultVerifier, JsonJws, JsonSignature, Jwk, JwsAlgorithm, JwsError, JwsHeader, SignError,
+    Signer, VerificationError,
 };
 use identity_kit::sd_jwt_vc::{
-    HashAlgorithm, KeyBinding, SdJwt, SdJwtBuilder, SdJwtError, SdJwtJson,
+    Disclosure, HashAlgorithm, KeyBinding, SdJwt, SdJwtBuilder, SdJwtError, SdJwtJson,
 };
 use identity_kit::vc::{JwtClaims, Timestamp};
 use serde_json::{Value, json};
@@ -81,9 +83,9 @@ fn rfc9901_8_2_flattened_sd_jwt_parses_and_its_signature_verifies() {
         panic!("one signature")
     };
     // §8.2: `{"alg": "ES256", "typ": "example+sd-jwt"}`.
-    let header = signature.header().unwrap();
-    assert_eq!(header.alg, JwsAlgorithm::ES256);
-    assert_eq!(header.typ.as_deref(), Some("example+sd-jwt"));
+    let decoded = signature.decode().unwrap();
+    assert_eq!(decoded.header().alg, JwsAlgorithm::ES256);
+    assert_eq!(decoded.header().typ.as_deref(), Some("example+sd-jwt"));
     assert_eq!(
         signature
             .decode()
@@ -145,7 +147,7 @@ fn rfc9901_8_2_flattened_sd_jwt_with_key_binding_parses_and_verifies() {
     );
     assert_eq!(
         compact.to_string_without_key_binding(),
-        sd_jwt.to_string_without_key_binding()
+        sd_jwt.to_compact_string_without_key_binding()
     );
     assert_eq!(compact.to_string().parse::<SdJwt>().unwrap(), compact);
 }
@@ -160,15 +162,17 @@ fn rfc9901_8_3_general_sd_jwt_parses_and_its_first_signature_verifies() {
         panic!("two signatures")
     };
     // The example names the key of each signature in its unprotected header.
-    assert_eq!(first.kid(), Some("issuer-key-1"));
-    assert_eq!(second.kid(), Some("issuer-key-2"));
+    assert_eq!(first.unprotected_kid(), Some("issuer-key-1"));
+    assert_eq!(second.unprotected_kid(), Some("issuer-key-2"));
+    assert_eq!(first.protected_kid(), None);
+    assert_eq!(second.protected_kid(), None);
     assert!(!first.protected_header().contains_key("kid"));
     assert_eq!(
         second.unprotected_header(),
         json!({"kid": "issuer-key-2"}).as_object().unwrap()
     );
     assert_eq!(
-        first.header().unwrap().typ.as_deref(),
+        first.decode().unwrap().header().typ.as_deref(),
         Some("example+sd-jwt")
     );
     // Appendix A.5 gives the key of the first signature. The RFC does not publish the key of
@@ -199,20 +203,29 @@ fn rfc9901_8_3_general_sd_jwt_parses_and_its_first_signature_verifies() {
         "qbyIWP3phVgxEsDRiwdw9W6BJ3dxiPLumcYpPbu4Eb8"
     );
     assert_eq!(
-        sd_jwt.to_string_without_key_binding(),
+        sd_jwt.to_compact_string_without_key_binding(),
         format!(
             "{}~{}~{}~",
-            first.to_compact(),
+            first.decode().unwrap().as_str(),
             sd_jwt.disclosures()[0].as_str(),
             sd_jwt.disclosures()[1].as_str()
         )
     );
 
-    // The compact serialization has no place for the `kid` of an unprotected header.
-    for index in [0, 1] {
+    // The compact serialization has no place for the `kid` of an unprotected header: neither
+    // the SD-JWT nor the signature alone converts.
+    for (index, signature) in [first, second].into_iter().enumerate() {
         let error = sd_jwt.to_compact(index).unwrap_err();
         assert!(
             matches!(&error, SdJwtError::Format(reason) if reason.contains("`kid`")),
+            "{error:?}"
+        );
+        let error = signature.to_compact().unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                JwsError::InvalidJsonSerialization { reason, .. } if reason.contains("unprotected header")
+            ),
             "{error:?}"
         );
     }
@@ -364,18 +377,126 @@ fn malformed_disclosures_and_key_binding_jwts_are_refused() {
 }
 
 #[test]
-fn an_empty_disclosures_array_reads_as_none_and_is_not_written_back() {
-    let json = changed(RFC9901_8_2_ISSUED, "/header", |header| {
+fn an_sd_jwt_without_disclosures_is_read_and_written_with_an_empty_array() {
+    let empty = changed(RFC9901_8_2_ISSUED, "/header", |header| {
         header["disclosures"] = json!([]);
     });
-
-    let sd_jwt = SdJwtJson::parse(&json).unwrap();
-
+    // Without `disclosures`, which here is without an unprotected header: an empty one is
+    // not a JWS (RFC 7515 §7.2.1).
+    let absent = changed(RFC9901_8_2_ISSUED, "", |jws| {
+        jws.as_object_mut().unwrap().remove("header");
+    });
+    // With another parameter in its place.
+    let other = changed(RFC9901_8_2_ISSUED, "/header", |header| {
+        *header = json!({"x": 1});
+    });
+    let sd_jwt = SdJwtJson::parse(&other).unwrap();
     assert!(sd_jwt.disclosures().is_empty());
-    // With nothing left in it, the unprotected header is absent (RFC 7515 §7.2.1).
-    let value: Value = serde_json::from_str(&sd_jwt.to_string()).unwrap();
-    assert!(value.get("header").is_none());
-    assert_eq!(sd_jwt.to_string().parse::<SdJwtJson>().unwrap(), sd_jwt);
+    assert_eq!(
+        serde_json::to_value(&sd_jwt).unwrap()["header"],
+        json!({"x": 1, "disclosures": []})
+    );
+
+    for json in [&empty, &absent] {
+        let sd_jwt = SdJwtJson::parse(json).unwrap();
+
+        assert!(sd_jwt.disclosures().is_empty());
+        // RFC 9901 §8.1 has `disclosures` in every SD-JWT: it is written, as an empty array.
+        let value: Value = serde_json::from_str(&sd_jwt.to_string()).unwrap();
+        assert_eq!(value["header"], json!({"disclosures": []}));
+        assert_eq!(
+            sd_jwt.signatures()[0].unprotected_header(),
+            json!({"disclosures": []}).as_object().unwrap()
+        );
+        assert_eq!(sd_jwt.to_string().parse::<SdJwtJson>().unwrap(), sd_jwt);
+        assert_eq!(sd_jwt, SdJwtJson::parse(&empty).unwrap());
+    }
+}
+
+#[test]
+fn disclosures_and_kb_jwt_outside_the_unprotected_header_are_refused() {
+    let presented = SdJwtJson::parse(RFC9901_8_2_PRESENTED).unwrap();
+    let disclosures: Vec<&str> = presented
+        .disclosures()
+        .iter()
+        .map(Disclosure::as_str)
+        .collect();
+    let kb_jwt = presented.key_binding_jwt().unwrap().as_str();
+    let refused = |json: &str, name: &str| {
+        let error = SdJwtJson::parse(json).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SdJwtError::Format(reason)
+                    if reason.starts_with(&format!("`{name}` is a member of the JWS or of a signature"))
+            ),
+            "{name}: {error:?}"
+        );
+        // The JWS alone has no opinion on a member it does not know.
+        JsonJws::parse(json).unwrap();
+    };
+
+    // The two as members of the JWS, where earlier drafts of the specification had them: with
+    // the header parameters gone, that would read as an SD-JWT that discloses nothing.
+    for (name, value) in [
+        ("disclosures", json!(disclosures)),
+        ("kb_jwt", json!(kb_jwt)),
+    ] {
+        let moved = {
+            let mut jws: Value = serde_json::from_str(RFC9901_8_2_PRESENTED).unwrap();
+            jws.as_object_mut().unwrap().remove("header");
+            jws[name] = value.clone();
+            jws.to_string()
+        };
+        refused(&moved, name);
+        // Next to the header parameters as well, and whatever their value is.
+        refused(
+            &changed(RFC9901_8_2_PRESENTED, "", |jws| jws[name] = value.clone()),
+            name,
+        );
+        refused(
+            &changed(RFC9901_8_2_PRESENTED, "", |jws| jws[name] = Value::Null),
+            name,
+        );
+        // As a member of an entry of `signatures`, next to `header`.
+        for index in [0, 1] {
+            refused(
+                &changed(RFC9901_8_3, &format!("/signatures/{index}"), |signature| {
+                    signature[name] = value.clone();
+                }),
+                name,
+            );
+        }
+    }
+    // A member of another name is not this crate's to refuse.
+    SdJwtJson::parse(&changed(RFC9901_8_2_PRESENTED, "", |jws| {
+        jws["_disclosures"] = json!([]);
+    }))
+    .unwrap();
+}
+
+#[test]
+fn a_key_binding_jwt_in_an_unknown_algorithm_does_not_parse() {
+    let kb_jwt = format!(
+        "{}.{}.AA",
+        encode(br#"{"alg":"SLH-DSA-SHA2-128s","typ":"kb+jwt"}"#),
+        encode(b"{}")
+    );
+    let json = changed(RFC9901_8_2_PRESENTED, "/header", |header| {
+        header["kb_jwt"] = json!(kb_jwt);
+    });
+
+    let error = SdJwtJson::parse(&json).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            SdJwtError::Jws(JwsError::UnsupportedAlgorithm(alg)) if alg == "SLH-DSA-SHA2-128s"
+        ),
+        "{error:?}"
+    );
+    // The JWS itself parses: the key binding JWT is an SD-JWT matter.
+    JsonJws::parse(&json).unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -391,7 +512,10 @@ fn a_flattened_sd_jwt_converts_to_compact_and_back() {
 
         assert_eq!(compact.disclosures(), sd_jwt.disclosures());
         assert_eq!(compact.key_binding_jwt(), sd_jwt.key_binding_jwt());
-        assert_eq!(compact.jwt().as_str(), sd_jwt.signatures()[0].to_compact());
+        assert_eq!(
+            compact.jwt().as_str(),
+            sd_jwt.signatures()[0].decode().unwrap().as_str()
+        );
         assert_eq!(compact.payload().unwrap(), sd_jwt.payload().unwrap());
         assert_eq!(SdJwtJson::from_compact(&compact).unwrap(), sd_jwt);
         assert!(matches!(
@@ -570,6 +694,241 @@ async fn sign_json_refuses_headers_that_do_not_fit() {
     ));
 }
 
+/// A signer that counts how often it is asked to sign.
+struct Counting<S>(S, AtomicUsize);
+
+#[async_trait::async_trait]
+impl<S: Signer> Signer for Counting<S> {
+    fn alg(&self) -> JwsAlgorithm {
+        self.0.alg()
+    }
+
+    fn kid(&self) -> Option<&str> {
+        self.0.kid()
+    }
+
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, SignError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.sign(signing_input).await
+    }
+}
+
+#[tokio::test]
+async fn sign_json_checks_every_header_before_the_first_signature_is_made() {
+    let first = Counting(Ed25519Signer::rfc8037(), AtomicUsize::new(0));
+    let es256 = Es256Signer::rfc7515_a3();
+    let claims = || SdJwtBuilder::new(json!({"a": 1}).as_object().unwrap().clone());
+    let eddsa = JwsHeader::new(JwsAlgorithm::EdDSA)
+        .with_typ("example+sd-jwt")
+        .with_kid("issuer-key-1");
+    let second = JwsHeader::new(JwsAlgorithm::ES256)
+        .with_typ("example+sd-jwt")
+        .with_kid("issuer-key-2");
+    let with = |change: &dyn Fn(&mut JwsHeader)| {
+        let mut header = second.clone();
+        change(&mut header);
+        header
+    };
+
+    // The headers a validator accepts.
+    claims()
+        .sign_json(&[(&eddsa, &first), (&second, &es256)])
+        .await
+        .unwrap();
+    assert_eq!(first.1.swap(0, Ordering::Relaxed), 1);
+
+    // The second header is refused each time, and the first signer has signed nothing.
+    for (header, expected) in [
+        (
+            with(&|header| header.typ = None),
+            "the headers of signatures 0 and 1 differ in `typ`",
+        ),
+        (
+            with(&|header| header.typ = Some("jwt".to_owned())),
+            "the headers of signatures 0 and 1 differ in `typ`",
+        ),
+        (
+            with(&|header| header.kid = None),
+            "the header of signature 1 names no key",
+        ),
+        (
+            with(&|header| header.kid = Some("issuer-key-1".to_owned())),
+            "the headers of signatures 0 and 1 name the same key",
+        ),
+        (
+            with(&|header| {
+                header
+                    .additional
+                    .insert("kb_jwt".to_owned(), json!("a.b.c"));
+            }),
+            "`kb_jwt` in the protected header of signature 1",
+        ),
+    ] {
+        let error = claims()
+            .sign_json(&[(&eddsa, &first), (&header, &es256)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SdJwtError::Format(reason) if reason.contains(expected)),
+            "{expected}: {error:?}"
+        );
+        assert_eq!(first.1.load(Ordering::Relaxed), 0, "{expected}");
+    }
+    // What the JWS encoder refuses: a critical header parameter, which no validator of this
+    // crate would accept, and an `alg` that is not the signer's.
+    let critical = with(&|header| {
+        header.crit = Some(vec!["exp".to_owned()]);
+        header.additional.insert("exp".to_owned(), json!(1));
+    });
+    assert!(matches!(
+        claims()
+            .sign_json(&[(&eddsa, &first), (&critical, &es256)])
+            .await,
+        Err(SdJwtError::Jws(JwsError::UnsupportedCritical(_)))
+    ));
+    let mismatched = with(&|header| header.alg = JwsAlgorithm::EdDSA);
+    assert!(matches!(
+        claims()
+            .sign_json(&[(&eddsa, &first), (&mismatched, &es256)])
+            .await,
+        Err(SdJwtError::Jws(JwsError::AlgorithmMismatch { .. }))
+    ));
+    assert_eq!(first.1.load(Ordering::Relaxed), 0);
+
+    // One signer may leave its key unnamed, as in the compact serialization: there the
+    // header of the single signature is the caller's to choose.
+    let unnamed = JwsHeader::new(JwsAlgorithm::EdDSA);
+    claims().sign_json(&[(&unnamed, &first)]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_signature_is_removed_and_the_disclosures_stay_in_the_first_header() {
+    let (sd_jwt, ed25519, es256) = issue().await;
+    let format_error = |result: Result<(), SdJwtError>, expected: &str| {
+        assert!(
+            matches!(&result, Err(SdJwtError::Format(reason)) if reason == expected),
+            "{expected}: {result:?}"
+        );
+    };
+
+    // The second one.
+    let mut first_alone = sd_jwt.clone();
+    first_alone.remove_signature(1).unwrap();
+    let [signature] = first_alone.signatures() else {
+        panic!("one signature")
+    };
+    assert_eq!(signature.alg(), Some(JwsAlgorithm::EdDSA));
+    assert_eq!(first_alone.disclosures(), sd_jwt.disclosures());
+    assert_eq!(
+        signature
+            .decode()
+            .unwrap()
+            .verify(&DefaultVerifier, &ed25519.public_jwk()),
+        Ok(())
+    );
+    // It stays in the general syntax, with what the first unprotected header carried.
+    let value: Value = serde_json::to_value(&first_alone).unwrap();
+    assert_eq!(
+        value["signatures"][0],
+        serde_json::to_value(&sd_jwt).unwrap()["signatures"][0]
+    );
+    assert_eq!(
+        first_alone.to_string().parse::<SdJwtJson>().unwrap(),
+        first_alone
+    );
+
+    // The first one: the disclosures move to the header of the signature that is first now.
+    let mut second_alone = sd_jwt.clone();
+    second_alone.remove_signature(0).unwrap();
+    let [signature] = second_alone.signatures() else {
+        panic!("one signature")
+    };
+    assert_eq!(signature.alg(), Some(JwsAlgorithm::ES256));
+    assert_eq!(
+        signature.unprotected_header().keys().collect::<Vec<_>>(),
+        ["disclosures"]
+    );
+    assert_eq!(second_alone.disclosures(), sd_jwt.disclosures());
+    assert_eq!(second_alone.process().unwrap(), sd_jwt.process().unwrap());
+    assert_eq!(
+        signature
+            .decode()
+            .unwrap()
+            .verify(&DefaultVerifier, &es256.public_jwk()),
+        Ok(())
+    );
+    assert_eq!(
+        second_alone.to_compact(0).unwrap(),
+        sd_jwt.to_compact(1).unwrap()
+    );
+    assert_eq!(
+        second_alone.to_string().parse::<SdJwtJson>().unwrap(),
+        second_alone
+    );
+
+    // Not the only one, not one that is not there, and not the first one from under a key
+    // binding JWT; a refused call changes nothing.
+    for mut sd_jwt in [first_alone.clone(), second_alone.clone()] {
+        let before = sd_jwt.clone();
+        format_error(
+            sd_jwt.remove_signature(0),
+            "the only signature of a JWS cannot be removed",
+        );
+        format_error(sd_jwt.remove_signature(1), "no signature at index 1");
+        assert_eq!(sd_jwt, before);
+    }
+    let mut bound = sd_jwt
+        .clone()
+        .sign_key_binding(&KeyBinding::new("aud", "nonce", now()), &es256)
+        .await
+        .unwrap();
+    let before = bound.clone();
+    format_error(
+        bound.remove_signature(0),
+        "the key binding JWT covers the first signature, which cannot be removed from under it",
+    );
+    format_error(bound.remove_signature(2), "no signature at index 2");
+    assert_eq!(bound, before);
+    bound.remove_signature(1).unwrap();
+    assert_eq!(bound.key_binding_jwt(), before.key_binding_jwt());
+    assert_eq!(
+        bound.sd_hash(HashAlgorithm::Sha256),
+        before.sd_hash(HashAlgorithm::Sha256)
+    );
+}
+
+#[test]
+fn a_member_that_is_not_understood_is_ignored_and_not_written_back() {
+    let json = changed(RFC9901_8_3, "", |jws| {
+        jws["extension"] = json!({"a": [1, 2, {"b": null}]});
+        jws["signatures"][1]["extension"] = json!(true);
+    });
+
+    let sd_jwt = SdJwtJson::parse(&json).unwrap();
+
+    // RFC 7515 §7.2.1: "Additional members can be present in both the JSON objects defined
+    // above; if not understood by implementations encountering them, they MUST be ignored."
+    assert_eq!(sd_jwt, SdJwtJson::parse(RFC9901_8_3).unwrap());
+    let written = serde_json::to_value(&sd_jwt).unwrap();
+    assert_eq!(written, serde_json::from_str::<Value>(RFC9901_8_3).unwrap());
+    assert_eq!(
+        serde_json::from_str::<Value>(&sd_jwt.to_string()).unwrap(),
+        written
+    );
+    // Serialized into another document, it is the same object.
+    assert_eq!(
+        serde_json::to_value(json!({ "credential": sd_jwt })).unwrap(),
+        json!({ "credential": written })
+    );
+    // The rule on member names holds for what is not understood too.
+    let twice = json.replacen(r#""extension":{"a""#, r#""extension":{"a":0,"a""#, 1);
+    assert_ne!(twice, json);
+    assert!(matches!(
+        SdJwtJson::parse(&twice),
+        Err(SdJwtError::Jws(JwsError::InvalidJsonSerialization { .. }))
+    ));
+}
+
 #[tokio::test]
 async fn selecting_disclosures_keeps_every_signature_and_drops_the_key_binding() {
     let (sd_jwt, _, es256) = issue().await;
@@ -593,7 +952,8 @@ async fn selecting_disclosures_keeps_every_signature_and_drops_the_key_binding()
         assert_eq!(presentation.signatures().len(), 2);
         // The signatures are untouched: no unprotected header is signed.
         for (signature, issued) in presentation.signatures().iter().zip(sd_jwt.signatures()) {
-            assert_eq!(signature.to_compact(), issued.to_compact());
+            assert_eq!(signature.protected(), issued.protected());
+            assert_eq!(signature.signature(), issued.signature());
         }
         assert_eq!(
             presentation.to_string().parse::<SdJwtJson>().unwrap(),
@@ -605,9 +965,10 @@ async fn selecting_disclosures_keeps_every_signature_and_drops_the_key_binding()
         None
     );
     assert_eq!(disclosed.process().unwrap().payload["given_name"], "John");
-    // Without a disclosure or a key binding JWT, the first unprotected header is absent.
+    // Without a disclosure, `disclosures` is an empty array (RFC 9901 §8.1) and not left out.
     let value: Value = serde_json::from_str(&nothing.to_string()).unwrap();
-    assert!(value["signatures"][0].get("header").is_none());
+    assert_eq!(value["signatures"][0]["header"], json!({"disclosures": []}));
+    assert!(value["signatures"][1].get("header").is_none());
 
     assert!(matches!(
         bound.disclose(&[claim_path!["address"]]),

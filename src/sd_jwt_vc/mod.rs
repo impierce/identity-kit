@@ -12,7 +12,7 @@
 //!   under one or several signatures, each in an algorithm and under a `kid` of its own, the
 //!   disclosures and the key binding JWT in the first unprotected header. The builders issue
 //!   one with `sign_json`, and [`SdJwtCredentialValidator::validate_json`] validates one with
-//!   a result per signature (ADR 0013).
+//!   a result per signature (ADR 0014).
 //! - [`SdJwtVc`] is an SD-JWT VC: `typ: dc+sd-jwt`, a `vct`, the registered claims that may
 //!   not be selectively disclosed kept as such, [`SdJwtVcBuilder`] to issue one and
 //!   [`SdJwtCredentialValidator`] to validate one, key binding included.

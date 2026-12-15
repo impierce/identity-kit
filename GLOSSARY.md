@@ -78,7 +78,7 @@ The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), on
 _Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)
 
 **JWS JSON Serialization**:
-A JWS as a JSON object: one payload under one signature (flattened) or several (general), each with a protected header of its own and an unprotected one (RFC 7515 §7.2; `JsonJws`).
+A JWS as a JSON object: one payload under one or several signatures, each with a protected header of its own and an unprotected one (RFC 7515 §7.2; `JsonJws`). The general syntax lists the signatures in `signatures`, one or more; the flattened syntax has exactly one, its members next to the payload.
 _Avoid_: JSON JWS, multi-signature JWT
 
 **Protected header**:
@@ -112,8 +112,11 @@ The entity the claims of a verifiable credential are about; not necessarily the 
 A JWT with selectively disclosable claims, issued with disclosures and presented with the subset the holder chooses (RFC 9901). Compact (`SdJwt`), or in the JWS JSON Serialization with one or several issuer signatures (`SdJwtJson`).
 
 **Counting signature**:
-A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accepts: it must validate. A signature in any other algorithm is ignored, and nothing is concluded from it (ADR 0013).
+A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accepts: it must validate. A signature in any other algorithm is ignored, and nothing is concluded from it (ADR 0014).
 _Avoid_: Valid signature (a counting signature may fail), required signature
+
+**Required algorithm**:
+An algorithm in which a JWS JSON serialized SD-JWT must have a counting signature for the validator to accept it (`SdJwtValidationOptions::required_algorithms`). The accepted algorithms say which signatures count; the required ones say which must be there (ADR 0014).
 
 **Disclosure**:
 The salted, base64url-encoded claim an SD-JWT conceals by its digest and reveals only when the holder includes it.

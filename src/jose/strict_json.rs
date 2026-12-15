@@ -4,12 +4,17 @@
 //! wins in some, the last one in others. Two parties that read the same text differently can be
 //! shown different contents, so the parsers of signed JSON objects here refuse the text.
 
+use core::cell::Cell;
 use core::fmt;
 use std::collections::HashSet;
 
 use serde::Deserialize;
-use serde::de::{Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
+use serde_json::{Map, Value};
+
+use crate::cause::quoted;
 
 /// Parses `json` as one JSON value, with nothing but whitespace after it.
 ///
@@ -26,18 +31,301 @@ pub(crate) fn from_slice(json: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice(json)
 }
 
+/// Why [`check`] refused a text.
+#[derive(Debug)]
+pub(crate) enum CheckError {
+    /// It is not one JSON value, or an object in it names a member twice.
+    Json(serde_json::Error),
+    /// The bounded member of the top-level object is an array of this many elements, more
+    /// than the bound.
+    TooMany(usize),
+}
+
+/// Checks that `json` is one JSON value whose objects, at every depth, name each member once,
+/// without building it. With `bound`, the member of that name in the top-level object is
+/// refused when it is an array of more elements than the number given: the elements beyond
+/// the bound are counted and not looked into.
+///
+/// # Errors
+///
+/// A [`CheckError`].
+pub(crate) fn check(json: &[u8], bound: Option<(&str, usize)>) -> Result<(), CheckError> {
+    let count = Cell::new(0);
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let checked = deserializer
+        .deserialize_any(UniqueVisitor {
+            bound: bound.map(|(member, max)| Bound {
+                member,
+                max,
+                count: &count,
+            }),
+        })
+        .and_then(|Unique| deserializer.end());
+    match (checked, bound) {
+        (_, Some((_, max))) if count.get() > max => Err(CheckError::TooMany(count.get())),
+        (Err(error), _) => Err(CheckError::Json(error)),
+        (Ok(()), _) => Ok(()),
+    }
+}
+
+/// The members of the object `json` is that `names` lists, and no others: a member this
+/// function is not asked for is skipped without being built. `Value::Null` when `json` is not
+/// an object.
+///
+/// The member `elements.0`, when it is an array, is read as its elements, each an object of
+/// which the members `elements.1` are kept; an element that is no object is `Value::Null`, as
+/// is the member when it is no array. The members `noted` are kept as `Value::Null`, whatever
+/// their value: the caller learns that they are there.
+///
+/// The text has passed [`check`]; this function looks for no repeated names.
+///
+/// # Errors
+///
+/// The JSON error.
+pub(crate) fn members(
+    json: &[u8],
+    names: &[&str],
+    elements: (&str, &[&str]),
+    noted: &[&str],
+) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let value = Members {
+        names,
+        elements: Some(elements),
+        noted,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+/// The object [`members`] reads.
+#[derive(Clone, Copy)]
+struct Members<'a> {
+    names: &'a [&'a str],
+    elements: Option<(&'a str, &'a [&'a str])>,
+    noted: &'a [&'a str],
+}
+
+impl<'de> DeserializeSeed<'de> for Members<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Members<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Value::Null)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            let value = match self.elements {
+                Some((member, names)) if member == name => map.next_value_seed(Elements {
+                    names,
+                    noted: self.noted,
+                })?,
+                _ if self.names.contains(&name.as_str()) => map.next_value::<Value>()?,
+                _ if self.noted.contains(&name.as_str()) => {
+                    map.next_value::<IgnoredAny>()?;
+                    Value::Null
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            object.insert(name, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+/// An array of objects of which [`Members`] keeps the named members.
+struct Elements<'a> {
+    names: &'a [&'a str],
+    noted: &'a [&'a str],
+}
+
+impl<'de> DeserializeSeed<'de> for Elements<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Elements<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut elements = Vec::new();
+        while let Some(element) = seq.next_element_seed(Members {
+            names: self.names,
+            elements: None,
+            noted: self.noted,
+        })? {
+            elements.push(element);
+        }
+        Ok(Value::Array(elements))
+    }
+}
+
+/// The bound [`check`] holds a member of the top-level object to.
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    member: &'a str,
+    max: usize,
+    count: &'a Cell<usize>,
+}
+
+impl<'de> DeserializeSeed<'de> for Bound<'_> {
+    type Value = Unique;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Unique, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Bound<'_> {
+    type Value = Unique;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_unit<E>(self) -> Result<Unique, E> {
+        Ok(Unique)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Unique, A::Error> {
+        UniqueVisitor { bound: None }.visit_map(map)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+        let mut count = 0_usize;
+        while count < self.max && seq.next_element::<Unique>()?.is_some() {
+            count += 1;
+        }
+        if count == self.max {
+            // Whatever follows is counted for the error and not looked into.
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                count += 1;
+                self.count.set(count);
+            }
+        }
+        if count > self.max {
+            return Err(A::Error::custom(format_args!(
+                "`{}` has {count} elements, more than the {} accepted",
+                self.member, self.max
+            )));
+        }
+        Ok(Unique)
+    }
+}
+
 /// A JSON value whose objects, at every depth, name each member once.
 struct Unique;
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(UniqueVisitor)
+        deserializer.deserialize_any(UniqueVisitor { bound: None })
     }
 }
 
-struct UniqueVisitor;
+/// Visits a value for [`Unique`]; `bound` is the bound of [`check`] on the top-level object.
+struct UniqueVisitor<'a> {
+    bound: Option<Bound<'a>>,
+}
 
-impl<'de> Visitor<'de> for UniqueVisitor {
+impl<'de> Visitor<'de> for UniqueVisitor<'_> {
     type Value = Unique;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -76,10 +364,14 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
         let mut names = HashSet::new();
         while let Some(name) = map.next_key::<String>()? {
-            map.next_value::<Unique>()?;
+            match self.bound {
+                Some(bound) if bound.member == name => map.next_value_seed(bound)?,
+                _ => map.next_value::<Unique>()?,
+            };
             if let Some(name) = names.replace(name) {
                 return Err(A::Error::custom(format_args!(
-                    "member `{name}` appears twice"
+                    "member {} appears twice",
+                    quoted(&name)
                 )));
             }
         }

@@ -5,7 +5,7 @@
 mod common;
 
 use identity_kit::jose::{
-    CompactJws, DefaultVerifier, JsonJws, Jwk, JwsAlgorithm, JwsError, JwsHeader,
+    CompactJws, DefaultVerifier, JsonJws, Jwk, JwkError, JwsAlgorithm, JwsError, JwsHeader, Signer,
     VerificationError, encode_compact, encode_json,
 };
 use serde_json::{Value, json};
@@ -60,7 +60,8 @@ fn flattened(protected: &str, header: Option<&Value>) -> String {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn rfc7515_a6_general_serialization_parses_and_both_signatures_verify() {
+fn rfc7515_a6_general_serialization_parses_and_each_signature_verifies_where_its_algorithm_is_built()
+ {
     let jws = JsonJws::parse(RFC7515_A6).unwrap();
 
     assert!(!jws.is_flattened());
@@ -86,23 +87,20 @@ fn rfc7515_a6_general_serialization_parses_and_both_signatures_verify() {
             .as_object()
             .unwrap()
     );
-    // A.6.3: the JOSE Headers are the unions.
-    let header = rs256.header().unwrap();
-    assert_eq!(
-        (header.alg, header.kid.as_deref()),
-        (JwsAlgorithm::RS256, Some("2010-12-29"))
-    );
-    let header = es256.header().unwrap();
-    assert_eq!(header.alg, JwsAlgorithm::ES256);
-    assert_eq!(
-        header.kid.as_deref(),
-        Some("e9bc097a-ce51-4036-9562-d2ade882db0d")
-    );
+    // A.6.3 has the JOSE Header of a signature as the union of the two. Here each parameter
+    // is read from the header it stands in: the `kid`s are unprotected, the `alg`s protected.
     assert_eq!(
         (rs256.alg_name(), rs256.alg()),
         ("RS256", Some(JwsAlgorithm::RS256))
     );
-    assert_eq!(es256.kid(), Some("e9bc097a-ce51-4036-9562-d2ade882db0d"));
+    assert_eq!(
+        (rs256.protected_kid(), rs256.unprotected_kid()),
+        (None, Some("2010-12-29"))
+    );
+    assert_eq!(
+        (es256.protected_kid(), es256.unprotected_kid()),
+        (None, Some("e9bc097a-ce51-4036-9562-d2ade882db0d"))
+    );
 
     // Each signature is the one of the compact JWS of Appendix A.2 and A.3.
     assert_eq!(rs256.signature().len(), 256);
@@ -111,15 +109,25 @@ fn rfc7515_a6_general_serialization_parses_and_both_signatures_verify() {
         es256.signing_input(),
         b"eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
     );
+    // What the signature secures is the compact JWS of Appendix A.3, and its header there
+    // is the protected one: the unprotected `kid` is no part of it.
+    let compact = es256.decode().unwrap();
     assert_eq!(
-        es256.to_compact(),
+        compact.as_str(),
         "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
     );
-    let compact = es256.decode().unwrap();
-    assert_eq!(compact.as_str(), es256.to_compact());
+    assert_eq!(compact.header(), &JwsHeader::new(JwsAlgorithm::ES256));
+    // The conversion to the compact serialization would lose the `kid`, and is refused.
+    assert!(matches!(
+        es256.to_compact(),
+        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason.contains("`kid`")
+    ));
     assert_eq!(compact.verify(&DefaultVerifier, &rfc7515_a3_key()), Ok(()));
     // The key of one signature does not verify the other.
-    assert!(compact.verify(&DefaultVerifier, &rfc7515_a2_key()).is_err());
+    assert!(matches!(
+        compact.verify(&DefaultVerifier, &rfc7515_a2_key()),
+        Err(VerificationError::Key(JwkError::UnexpectedKeyType { kty, .. })) if kty == "RSA"
+    ));
 
     let result = rs256
         .decode()
@@ -144,7 +152,7 @@ fn rfc7515_a7_flattened_serialization_parses_and_verifies() {
         panic!("one signature")
     };
     assert_eq!(
-        signature.kid(),
+        signature.unprotected_kid(),
         Some("e9bc097a-ce51-4036-9562-d2ade882db0d")
     );
     assert_eq!(
@@ -266,7 +274,10 @@ fn members_named_twice_are_refused_at_every_level() {
         ),
         "{error:?}"
     );
-    assert!(error.to_string().contains("`kid` appears twice"), "{error}");
+    assert!(
+        error.to_string().contains(r#"member "kid" appears twice"#),
+        "{error}"
+    );
 }
 
 #[test]
@@ -330,6 +341,20 @@ fn unknown_shapes_are_refused() {
         r#"{"payload":"","protected":"eyJhbGciOiJFUzI1NiJ9","header":"kid","signature":"AA"}"#,
         "`header` is not an object",
     );
+    // `null` is a value of the wrong type, not an absent member.
+    invalid(
+        r#"{"payload":null,"protected":"eyJhbGciOiJFUzI1NiJ9","signature":"AA"}"#,
+        "`payload` is not a string",
+    );
+    invalid(
+        r#"{"payload":"","protected":"eyJhbGciOiJFUzI1NiJ9","header":null,"signature":"AA"}"#,
+        "`header` is not an object",
+    );
+    invalid(
+        r#"{"payload":"","signatures":null}"#,
+        "`signatures` is not an array",
+    );
+    invalid(r#"{"payload":"","signatures":[null]}"#, "is not an object");
     // §7.2.1: `header` is absent when it would be empty.
     invalid(
         r#"{"payload":"","protected":"eyJhbGciOiJFUzI1NiJ9","header":{},"signature":"AA"}"#,
@@ -468,8 +493,16 @@ fn parameters_that_must_be_protected_are_refused_in_an_unprotected_header() {
         );
         let error = JsonJws::parse(&jws).unwrap_err();
         assert!(
-            matches!(&error, JwsError::InvalidHeader { reason, .. } if reason.contains(name)),
+            matches!(&error, JwsError::InvalidJsonSerialization { reason, .. } if reason.contains(name)),
             "{name}: {error:?}"
+        );
+        // The message names the header the parameter stands in.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid JWS JSON Serialization: `{name}` in an unprotected header; it must be \
+                 integrity-protected"
+            )
         );
     }
     // An unencoded payload (RFC 7797) would make `payload` something else than base64url.
@@ -480,11 +513,26 @@ fn parameters_that_must_be_protected_are_refused_in_an_unprotected_header() {
         )),
         Err(JwsError::UnencodedPayload)
     ));
+    // `b64: true` is what a JWS without `b64` is. With `crit` naming it, as RFC 7797 §6
+    // requires of a producer, the signature parses and cannot be decoded: this crate
+    // understands no critical extension.
     JsonJws::parse(&flattened(
         &protected(r#"{"alg":"ES256","b64":true}"#),
         None,
     ))
+    .unwrap()
+    .first_signature()
+    .decode()
     .unwrap();
+    let critical = JsonJws::parse(&flattened(
+        &protected(r#"{"alg":"ES256","b64":true,"crit":["b64"]}"#),
+        None,
+    ))
+    .unwrap();
+    assert!(matches!(
+        critical.first_signature().decode(),
+        Err(JwsError::UnsupportedCritical(names)) if names == ["b64"]
+    ));
 }
 
 #[test]
@@ -508,26 +556,25 @@ fn a_signature_this_crate_cannot_verify_parses_and_is_refused_when_used() {
         (unknown.alg_name(), unknown.alg()),
         ("SLH-DSA-SHA2-128s", None)
     );
-    assert_eq!(unknown.kid(), Some("2010-12-29"));
-    assert!(matches!(
-        unknown.header(),
-        Err(JwsError::UnsupportedAlgorithm(alg)) if alg == "SLH-DSA-SHA2-128s"
-    ));
+    assert_eq!(unknown.unprotected_kid(), Some("2010-12-29"));
     assert!(matches!(
         unknown.decode(),
-        Err(JwsError::UnsupportedAlgorithm(_))
+        Err(JwsError::UnsupportedAlgorithm(alg)) if alg == "SLH-DSA-SHA2-128s"
     ));
-    assert!(unknown.to_compact().starts_with(unknown.protected()));
 
     assert_eq!(critical.alg(), Some(JwsAlgorithm::ES256));
     assert!(matches!(
-        critical.header(),
+        critical.decode(),
         Err(JwsError::UnsupportedCritical(names)) if names == ["exp"]
     ));
-    assert!(matches!(
-        critical.decode(),
-        Err(JwsError::UnsupportedCritical(_))
-    ));
+    // Nothing in the way of converting it: the compact serialization carries the same
+    // header.
+    assert!(
+        critical
+            .to_compact()
+            .unwrap()
+            .starts_with(critical.protected())
+    );
 
     assert_eq!(
         es256
@@ -563,8 +610,10 @@ async fn encode_json_signs_one_payload_with_every_signer() {
     let [first, second] = jws.signatures() else {
         panic!("two signatures")
     };
-    assert_eq!(first.header().unwrap(), headers[0]);
-    assert_eq!(second.header().unwrap(), headers[1]);
+    assert_eq!(first.decode().unwrap().header(), &headers[0]);
+    assert_eq!(second.decode().unwrap().header(), &headers[1]);
+    assert_eq!(first.protected_kid(), Some("did:example:issuer#ed25519"));
+    assert_eq!(first.unprotected_kid(), None);
     assert!(first.unprotected_header().is_empty() && second.unprotected_header().is_empty());
     assert_eq!(
         first
@@ -583,7 +632,7 @@ async fn encode_json_signs_one_payload_with_every_signer() {
     // Each signature is the one `encode_compact` makes of the same header: EdDSA signs
     // deterministically.
     assert_eq!(
-        first.to_compact(),
+        first.to_compact().unwrap(),
         encode_compact(&headers[0], RFC7515_PAYLOAD, &ed25519)
             .await
             .unwrap()
@@ -653,6 +702,63 @@ async fn encode_json_refuses_what_it_cannot_serialize() {
         encode_json(b"{}", &[(&twice, &ed25519)]).await,
         Err(JwsError::InvalidHeader { .. })
     ));
+    // A critical extension would not be read back.
+    let mut critical = eddsa.clone();
+    critical.crit = Some(vec!["exp".to_owned()]);
+    assert!(matches!(
+        encode_json(b"{}", &[(&critical, &ed25519)]).await,
+        Err(JwsError::UnsupportedCritical(names)) if names == ["exp"]
+    ));
+}
+
+/// A signer that counts how often it is asked to sign.
+struct Counting<S>(S, std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl<S: Signer> Signer for Counting<S> {
+    fn alg(&self) -> JwsAlgorithm {
+        self.0.alg()
+    }
+
+    fn kid(&self) -> Option<&str> {
+        self.0.kid()
+    }
+
+    async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>, identity_kit::jose::SignError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.sign(signing_input).await
+    }
+}
+
+#[tokio::test]
+async fn encode_json_checks_every_header_before_it_signs() {
+    let first = Counting(Ed25519Signer::rfc8037(), 0.into());
+    let eddsa = JwsHeader::new(JwsAlgorithm::EdDSA);
+    let es256 = Es256Signer::rfc7515_a3();
+    let mut critical = eddsa.clone();
+    critical.crit = Some(vec!["exp".to_owned()]);
+    let mut unencoded = eddsa.clone();
+    unencoded.additional.insert("b64".to_owned(), json!(false));
+    let mut twice = eddsa.clone().with_typ("a");
+    twice.additional.insert("typ".to_owned(), json!("b"));
+
+    // The second header is refused each time: the first signer has signed nothing.
+    for (bad, signer) in [
+        (&critical, &first as &dyn Signer),
+        (&unencoded, &first),
+        (&twice, &first),
+        (&eddsa, &es256),
+    ] {
+        encode_json(b"{}", &[(&eddsa, &first), (bad, signer)])
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(first.1.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    encode_json(b"{}", &[(&eddsa, &first), (&eddsa, &first)])
+        .await
+        .unwrap();
+    assert_eq!(first.1.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -671,8 +777,8 @@ async fn a_compact_jws_converts_to_the_flattened_syntax_and_back() {
     let [signature] = jws.signatures() else {
         panic!("one signature")
     };
-    assert_eq!(signature.to_compact(), token);
-    assert_eq!(signature.header().unwrap(), header);
+    assert_eq!(signature.to_compact().unwrap(), token);
+    assert_eq!(signature.decode().unwrap().header(), &header);
     assert!(signature.unprotected_header().is_empty());
     let value: Value = serde_json::from_str(&jws.to_string()).unwrap();
     assert!(value.get("header").is_none() && value.get("signatures").is_none());
@@ -708,7 +814,7 @@ fn unprotected_header_parameters_are_set_and_removed() {
     for name in ["crit", "b64"] {
         assert!(matches!(
             jws.set_unprotected(0, name, json!(null)),
-            Err(JwsError::InvalidHeader { .. })
+            Err(JwsError::InvalidJsonSerialization { .. })
         ));
     }
     assert!(matches!(
@@ -729,4 +835,153 @@ fn unprotected_header_parameters_are_set_and_removed() {
     let value: Value = serde_json::from_str(&jws.to_string()).unwrap();
     assert!(value["signatures"][0].get("header").is_none());
     assert_eq!(jws.to_string().parse::<JsonJws>().unwrap(), jws);
+}
+
+#[test]
+fn removing_an_unprotected_parameter_keeps_the_order_of_the_others() {
+    let mut jws = JsonJws::parse(RFC7515_A7).unwrap();
+    for name in ["a", "b", "c"] {
+        jws.set_unprotected(0, name, json!(name)).unwrap();
+    }
+
+    assert_eq!(
+        jws.remove_unprotected(0, "kid"),
+        Some(json!("e9bc097a-ce51-4036-9562-d2ade882db0d"))
+    );
+
+    let names: Vec<&str> = jws
+        .first_signature()
+        .unprotected_header()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    assert!(
+        jws.to_string()
+            .contains(r#""header":{"a":"a","b":"b","c":"c"}"#)
+    );
+}
+
+#[test]
+fn a_signature_is_removed_and_the_last_one_stays() {
+    let mut jws = JsonJws::parse(RFC7515_A6).unwrap();
+
+    assert!(matches!(
+        jws.remove_signature(2),
+        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason == "no signature at index 2"
+    ));
+    let removed = jws.remove_signature(0).unwrap();
+
+    assert_eq!(removed.alg(), Some(JwsAlgorithm::RS256));
+    let [es256] = jws.signatures() else {
+        panic!("one signature")
+    };
+    assert_eq!(es256.alg(), Some(JwsAlgorithm::ES256));
+    // What stays verifies as before, and is still the general syntax.
+    assert_eq!(verify_at(&jws, 0, &rfc7515_a3_key()), Ok(()));
+    assert!(!jws.is_flattened());
+    assert_eq!(jws.to_string().parse::<JsonJws>().unwrap(), jws);
+    // A JWS has at least one signature.
+    assert!(matches!(
+        jws.remove_signature(0),
+        Err(JwsError::InvalidJsonSerialization { reason, .. })
+            if reason == "the only signature of a JWS cannot be removed"
+    ));
+    assert_eq!(jws.signatures().len(), 1);
+}
+
+#[test]
+fn the_bound_on_signatures_is_held_while_the_text_is_read() {
+    // Two million entries: refused by their number, with none of them built. What the
+    // entries are does not matter beyond the bound, and a JSON error after it is still one.
+    let mut text = String::from(r#"{"payload":"","signatures":["#);
+    for index in 0..2_000_000 {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push_str("{}");
+    }
+    assert!(matches!(
+        JsonJws::parse(&format!("{text}]}}")),
+        Err(JwsError::TooManySignatures {
+            count: 2_000_000,
+            max: 8
+        })
+    ));
+    assert!(matches!(
+        JsonJws::parse(&format!("{text},1,[2],\"3\"]}}")),
+        Err(JwsError::TooManySignatures {
+            count: 2_000_003,
+            max: 8
+        })
+    ));
+    assert!(matches!(
+        JsonJws::parse(&text),
+        Err(JwsError::TooManySignatures { .. } | JwsError::InvalidJsonSerialization { .. })
+    ));
+    // A member of that name further down is not the list of signatures.
+    let nested = format!(
+        r#"{{"payload":"","protected":"eyJhbGciOiJFUzI1NiJ9","signature":"AA","x":{{"signatures":[{}]}}}}"#,
+        vec!["1"; 20].join(",")
+    );
+    assert_eq!(JsonJws::parse(&nested).unwrap().signatures().len(), 1);
+}
+
+#[test]
+fn members_that_are_not_understood_are_held_to_the_rule_on_names_and_not_built() {
+    // Unknown members of any shape and size are skipped; a name given twice in one is still
+    // refused, as is text that is not JSON.
+    let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    let jws = format!(
+        r#"{{"x":{deep},"payload":"","y":{{"z":[1e3,-0,null,"\ud83d\ude00"]}},"signatures":[{{"q":{deep},"protected":"eyJhbGciOiJFUzI1NiJ9","signature":"AA"}}]}}"#
+    );
+    let parsed = JsonJws::parse(&jws).unwrap();
+    assert_eq!(
+        parsed.to_string(),
+        r#"{"payload":"","signatures":[{"protected":"eyJhbGciOiJFUzI1NiJ9","signature":"AA"}]}"#
+    );
+    for bad in [r#"{"a":1,"a":2}"#, "1e999", r#""\ud800""#] {
+        let jws = format!(
+            r#"{{"payload":"","protected":"eyJhbGciOiJFUzI1NiJ9","signature":"AA","x":{bad}}}"#
+        );
+        assert!(
+            matches!(
+                JsonJws::parse(&jws),
+                Err(JwsError::InvalidJsonSerialization {
+                    source: Some(_),
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn token_text_in_a_message_is_quoted_and_cut() {
+    // A member name and an algorithm name with a line break: escaped in the message.
+    let error = JsonJws::parse("{\"payload\":\"\",\"a\\nb\":1,\"a\\nb\":2}").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with(r#"member "a\nb" appears twice at line 1 column 32"#),
+        "{error}"
+    );
+    let alg = format!("X\n{}", "y".repeat(100));
+    let jws = flattened(&protected(&json!({ "alg": alg }).to_string()), None);
+    let error = JsonJws::parse(&jws)
+        .unwrap()
+        .first_signature()
+        .decode()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(r#"unsupported JWS algorithm "X\n{}"…"#, "y".repeat(62))
+    );
+    let mut jws = JsonJws::parse(RFC7515_A7).unwrap();
+    let error = jws.set_unprotected(0, "alg", json!(1)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        r#"header parameter "alg" is in both the protected and the unprotected header"#
+    );
 }

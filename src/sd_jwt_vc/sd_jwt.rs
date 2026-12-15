@@ -258,7 +258,6 @@ impl SdJwt {
     }
 }
 
-/// The `_sd_alg` of `payload`.
 /// The disclosures `parts` encode, in order, none of them empty or given twice.
 pub(super) fn parse_disclosures<'a>(
     parts: impl IntoIterator<Item = &'a str>,

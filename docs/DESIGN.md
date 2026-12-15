@@ -20,7 +20,7 @@ implemented; [`FEATURES.md`](FEATURES.md) tracks the status of each feature and 
    `match` over a closed enum anywhere in the library.
 3. **JWT/JWS and SD-JWT, and JWE for encrypted responses.** No JSON-LD processing, no Data
    Integrity proofs. `@context` is carried as data. A JWS is compact, or in the JWS JSON
-   Serialization where one payload needs several signatures (ADR 0013). JWE is what HAIP requires of an encrypted
+   Serialization where one payload needs several signatures (ADR 0014). JWE is what HAIP requires of an encrypted
    response and no more: ECDH-ES on P-256 with AES-GCM, compact serialization (ADR 0009).
 4. **The key store is shaped by remote signers.** Opaque key ids, one algorithm per key, optional
    key generation, declared algorithm support, JWS-ready signatures. A KMS or HSM is the design
@@ -182,8 +182,8 @@ pub struct DefaultVerifier;                    // ed25519-dalek, p256, k256 (sec
 pub fn ml_dsa_external_mu(key: &Jwk, message: &[u8]) -> Result<[u8; 64]>;  // the μ remote signers sign (AWS KMS `EXTERNAL_MU`)
 pub struct CompactJws { .. }                   // decode(token); header(), kid(), alg(), signing_input(), payload(), signature(), claims::<T>() (unverified)
 pub async fn encode_compact(header: &Header, payload: &[u8], signer: &dyn Signer) -> Result<String>;
-pub struct JsonJws { .. }                      // parse(json), general or flattened (RFC 7515 §7.2), at most MAX_SIGNATURES; payload(), signatures(); Display, Serialize
-pub struct JsonSignature { .. }                // protected_header(), unprotected_header(), alg(), kid(), signature(); to_compact(), decode() -> CompactJws
+pub struct JsonJws { .. }                      // parse(json), general or flattened (RFC 7515 §7.2), at most MAX_SIGNATURES; payload(), signatures(), remove_signature(i); Display, Serialize
+pub struct JsonSignature { .. }                // protected_header(), unprotected_header(), alg(), protected_kid(), unprotected_kid(), signature(); decode() -> CompactJws (protected header), to_compact() (none unprotected)
 pub async fn encode_json(payload: &[u8], signers: &[(&JwsHeader, &dyn Signer)]) -> Result<JsonJws>;  // one payload, one signature per signer
 #[async_trait] pub trait Signer: Send + Sync { fn alg(&self) -> JwsAlgorithm; fn kid(&self) -> Option<&str>; async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>>; }
 pub struct JwtClaims { iss, sub, aud: Option<OneOrMany<String>>, exp, nbf, iat, jti, additional }  // RFC 7519 registered claims; re-exported from `vc` (ADR 0006)
@@ -425,7 +425,7 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   `SdJwtBuilder` concealing claims at `ClaimPath`s (recursive disclosures, decoys, pluggable
   salts); `SdJwtJson`, the SD-JWT in the JWS JSON Serialization (RFC 9901 §8) with one or several
   issuer signatures, `disclosures` and `kb_jwt` in the first unprotected header, the key binding
-  JWT's `sd_hash` over the first signature, `sign_json` on the builders (ADR 0013); `SdJwtVc` with `typ: dc+sd-jwt` (`vc+sd-jwt` accepted when the payload has `vct`),
+  JWT's `sd_hash` over the first signature, `sign_json` on the builders (ADR 0014); `SdJwtVc` with `typ: dc+sd-jwt` (`vc+sd-jwt` accepted when the payload has `vct`),
   `SdJwtVcClaims` with the registered claims first-class and the non-disclosable ones
   enforced, `SdJwtVcBuilder`; `SdJwtCredentialV2` for a VCDM 2.0 credential secured with
   SD-JWT (VC-JOSE-COSE §3.2.1: `typ: vc+sd-jwt`, the `CredentialV2` as the payload, `cnf` and
@@ -439,7 +439,8 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   given (the default), or whenever the credential has `cnf` (HAIP), the `vc` `StatusCheck` with a `StatusPolicy` for `status` and
   `credentialStatus`; `validate_json` and `validate_json_v2` for an `SdJwtJson`: every signature
   in an accepted algorithm validated as that of a compact SD-JWT, the others ignored, at least
-  one counting, a `SignatureResult` per signature, ADR 0013). `JwtPresentationValidator::validate_v2` unwraps `vc+sd-jwt` envelopes
+  one counting, one in each `required_algorithms`, no key twice, one issuer, a
+  `SignatureResult` per signature, ADR 0014). `JwtPresentationValidator::validate_v2` unwraps `vc+sd-jwt` envelopes
   next to `vc+jwt` ones (`PresentedCredentialV2`), with key binding required per
   `PresentationValidationOptions` and its `KeyBindingPolicy`.
 - `status_list` (`status-list`): the IETF Token Status List (draft 21), which the draft defines for

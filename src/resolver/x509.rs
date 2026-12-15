@@ -3,6 +3,7 @@
 
 use core::fmt;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -405,6 +406,8 @@ struct Usage {
 pub struct X509Certificate {
     der: Vec<u8>,
     subject: String,
+    subject_der: Vec<u8>,
+    alternative_names: BTreeSet<Vec<u8>>,
     issuer: String,
     self_issued: bool,
     ca: bool,
@@ -433,8 +436,10 @@ impl X509Certificate {
         let certificate = Certificate::from_der(der)?;
         let tbs = certificate.tbs_certificate();
         let (mut dns_names, mut uris) = (Vec::new(), Vec::new());
+        let mut alternative_names = BTreeSet::new();
         if let Some((_, SubjectAltName(names))) = tbs.get_extension::<SubjectAltName>()? {
             for name in names {
+                alternative_names.insert(name.to_der()?);
                 match name {
                     GeneralName::DnsName(name) => dns_names.push(name.to_string()),
                     GeneralName::UniformResourceIdentifier(uri) => uris.push(uri.to_string()),
@@ -463,6 +468,8 @@ impl X509Certificate {
         Ok(Self {
             der: der.to_vec(),
             subject: tbs.subject().to_string(),
+            subject_der: tbs.subject().to_der()?,
+            alternative_names,
             issuer: tbs.issuer().to_string(),
             self_issued: tbs.subject().to_der()? == tbs.issuer().to_der()?,
             ca,
@@ -485,6 +492,25 @@ impl X509Certificate {
     /// The subject's distinguished name, as a string (RFC 4514): `CN=Example Issuer,O=Example,C=DE`.
     pub fn subject(&self) -> &str {
         &self.subject
+    }
+
+    /// Whether this certificate and `other` are issued to one subject: their subject
+    /// distinguished names are equal byte for byte, as RFC 5280 §7.1 lets a comparison be
+    /// done that knows no more than the encoding. A certificate with an empty subject is
+    /// identified by its Subject Alternative Name extension (RFC 5280 §4.1.2.6): two such
+    /// certificates have one subject when they carry the same set of names, and at least
+    /// one.
+    ///
+    /// Nothing is verified: two certificates anyone made can say they have one subject.
+    pub fn same_subject(&self, other: &Self) -> bool {
+        // An empty `RDNSequence`.
+        const EMPTY: [u8; 2] = [0x30, 0x00];
+        if self.subject_der != other.subject_der {
+            return false;
+        }
+        self.subject_der != EMPTY
+            || (!self.alternative_names.is_empty()
+                && self.alternative_names == other.alternative_names)
     }
 
     /// The issuer's distinguished name, as a string (RFC 4514).
@@ -894,6 +920,8 @@ mod tests {
         X509Certificate {
             der: Vec::new(),
             subject: "CN=example".to_owned(),
+            subject_der: Vec::new(),
+            alternative_names: BTreeSet::new(),
             issuer: "CN=ca".to_owned(),
             self_issued: false,
             ca: false,
