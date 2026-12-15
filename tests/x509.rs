@@ -1023,6 +1023,57 @@ async fn resolves_only_certificate_chains() {
     );
 }
 
+/// The trust anchor a chain validates against, of those a resolver trusts; none for a chain
+/// that does not validate, for another reference, and from a resolver that does not validate
+/// chains.
+#[tokio::test]
+async fn names_the_trust_anchor_a_chain_validates_against() {
+    let certified = certified();
+    let resolver = X509Resolver::new([other_anchor(), certified.anchor.clone()]).unwrap();
+    let chain = KeyReference::X509Chain(certified.chain.clone());
+    let after = 31_536_000_002;
+    let shared = Arc::new(resolver.clone());
+    let composite = CompositeKeyResolver::new()
+        .with(JwkResolver)
+        .with(resolver.clone());
+    let resolvers: [&dyn KeyResolver; 4] = [&resolver, &shared, &&resolver, &composite];
+    for resolver in resolvers {
+        for role in [KeyRole::Issuer, KeyRole::Subject] {
+            assert_eq!(
+                resolver.trust_anchor_at(&chain, role, DEFAULT_TIME).await,
+                Some(certified.anchor.clone())
+            );
+        }
+        assert_eq!(
+            resolver
+                .trust_anchor_at(&chain, KeyRole::Issuer, after)
+                .await,
+            None
+        );
+    }
+    // The other anchor alone does not certify the chain.
+    let other = X509Resolver::new([other_anchor()]).unwrap();
+    assert_eq!(
+        other
+            .trust_anchor_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .await,
+        None
+    );
+    let by_value = KeyReference::Jwk(Box::new(certified.key.clone()));
+    assert_eq!(
+        resolver
+            .trust_anchor_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+            .await,
+        None
+    );
+    assert_eq!(
+        JwkResolver
+            .trust_anchor_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .await,
+        None
+    );
+}
+
 /// A signer with a chain names its key by `x5c`, and by nothing else.
 #[test]
 fn certified_signer_puts_the_chain_in_the_header() {

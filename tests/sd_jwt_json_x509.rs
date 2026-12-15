@@ -1,13 +1,17 @@
 //! `SdJwtCredentialValidator` on JWS JSON serialized SD-JWTs (RFC 9901 §8) signed with
 //! certificate chains (SD-JWT VC §3.5). An SD-JWT without `iss` has the subject of a
 //! certificate as its issuer, so its signatures must come with certificates of one subject.
-//! The chains are built here by hand: two keys certified by one root.
+//! The chains are built here by hand: two keys certified by one root, directly or through an
+//! issuing CA, and by CAs under another root.
 #![cfg(all(feature = "sd-jwt", feature = "x509"))]
 
 mod common;
 
-use identity_kit::jose::{AcceptedAlgorithms, CertifiedSigner, DefaultVerifier, JwsAlgorithm};
-use identity_kit::resolver::{KeyReference, X509Certificate, X509Resolver};
+use identity_kit::jose::{AcceptedAlgorithms, CertifiedSigner, DefaultVerifier, Jwk, JwsAlgorithm};
+use identity_kit::resolver::{
+    CompositeKeyResolver, JwkResolver, KeyReference, KeyResolutionError, KeyResolver, KeyRole,
+    X509Certificate, X509Resolver,
+};
 use identity_kit::sd_jwt_vc::validation::SdJwtValidationOptions;
 use identity_kit::sd_jwt_vc::{
     SdJwtCredentialValidator, SdJwtError, SdJwtJson, SdJwtValidationError, SdJwtVcBuilder,
@@ -86,11 +90,6 @@ fn subject_alt_name(dns_names: &[&str]) -> Vec<u8> {
     ])
 }
 
-/// The root's key: Ed25519, from a fixed seed.
-fn root_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[42; 32])
-}
-
 fn ed25519_spki(key: &ed25519_dalek::SigningKey) -> Vec<u8> {
     sequence(&[ED25519, &bit_string(key.verifying_key().as_bytes())])
 }
@@ -114,48 +113,113 @@ fn es256_spki() -> Vec<u8> {
 /// A version 3 certificate the root issues to `subject`, a DER name, for `subject_key` (a
 /// `SubjectPublicKeyInfo`) with `extensions`, valid from 2020 to 2049.
 fn certificate(serial: u8, subject: &[u8], subject_key: &[u8], extensions: &[Vec<u8>]) -> Vec<u8> {
-    use ed25519_dalek::Signer as _;
-    let validity = sequence(&[&tlv(0x17, b"200101000000Z"), &tlv(0x17, b"491231235959Z")]);
-    let mut parts = vec![
-        // `[0] EXPLICIT INTEGER 2`: version 3.
-        vec![0xa0, 0x03, 0x02, 0x01, 0x02],
-        tlv(0x02, &[serial]),
-        ED25519.to_vec(),
-        name("Example Root"),
-        validity,
-        subject.to_vec(),
-        subject_key.to_vec(),
-    ];
-    if !extensions.is_empty() {
-        let extensions: Vec<&[u8]> = extensions.iter().map(Vec::as_slice).collect();
-        parts.push(tlv(0xa3, &sequence(&extensions)));
+    ROOT.issue(serial, subject, subject_key, extensions)
+}
+
+/// A certification authority: the seed of its Ed25519 key and its name.
+struct Ca {
+    seed: u8,
+    name: &'static str,
+}
+
+/// The root of [`validator`].
+const ROOT: Ca = Ca {
+    seed: 42,
+    name: "Example Root",
+};
+
+impl Ca {
+    fn key(&self) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[self.seed; 32])
     }
-    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    let tbs = sequence(&parts);
-    let signature = root_key().sign(&tbs).to_bytes();
-    sequence(&[&tbs, ED25519, &bit_string(&signature)])
+
+    /// A version 3 certificate this CA issues to `subject`, a DER name, for `subject_key` (a
+    /// `SubjectPublicKeyInfo`) with `extensions`, valid from 2020 to 2049.
+    fn issue(
+        &self,
+        serial: u8,
+        subject: &[u8],
+        subject_key: &[u8],
+        extensions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        let validity = sequence(&[&tlv(0x17, b"200101000000Z"), &tlv(0x17, b"491231235959Z")]);
+        let mut parts = vec![
+            // `[0] EXPLICIT INTEGER 2`: version 3.
+            vec![0xa0, 0x03, 0x02, 0x01, 0x02],
+            tlv(0x02, &[serial]),
+            ED25519.to_vec(),
+            name(self.name),
+            validity,
+            subject.to_vec(),
+            subject_key.to_vec(),
+        ];
+        if !extensions.is_empty() {
+            let extensions: Vec<&[u8]> = extensions.iter().map(Vec::as_slice).collect();
+            parts.push(tlv(0xa3, &sequence(&extensions)));
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let tbs = sequence(&parts);
+        let signature = self.key().sign(&tbs).to_bytes();
+        sequence(&[&tbs, ED25519, &bit_string(&signature)])
+    }
+
+    /// The certificate this CA issues to the CA `subject`.
+    fn certify(&self, serial: u8, subject: &Ca) -> Vec<u8> {
+        self.issue(
+            serial,
+            &name(subject.name),
+            &ed25519_spki(&subject.key()),
+            &[basic_constraints()],
+        )
+    }
+
+    /// This CA's self-signed certificate, as a trust anchor.
+    fn root(&self) -> Vec<u8> {
+        self.certify(1, self)
+    }
+
+    /// The RFC 7515 A.3 key, which signs ES256, certified for `subject`, with `chain` after
+    /// the leaf.
+    fn es256_signer(
+        &self,
+        serial: u8,
+        subject: &str,
+        chain: &[Vec<u8>],
+    ) -> CertifiedSigner<Es256Signer> {
+        let leaf = self.issue(serial, &name(subject), &es256_spki(), &[]);
+        CertifiedSigner::new(
+            Es256Signer::rfc7515_a3(),
+            [vec![leaf], chain.to_vec()].concat(),
+        )
+    }
+
+    /// The RFC 8037 key, which signs EdDSA, certified for `subject`, with `chain` after the
+    /// leaf.
+    fn eddsa_signer(
+        &self,
+        serial: u8,
+        subject: &str,
+        chain: &[Vec<u8>],
+    ) -> CertifiedSigner<Ed25519Signer> {
+        let signer = Ed25519Signer::rfc8037();
+        let leaf = self.issue(serial, &name(subject), &ed25519_spki(&signer.key), &[]);
+        CertifiedSigner::new(signer, [vec![leaf], chain.to_vec()].concat())
+    }
 }
 
 fn root() -> Vec<u8> {
-    certificate(
-        1,
-        &name("Example Root"),
-        &ed25519_spki(&root_key()),
-        &[basic_constraints()],
-    )
+    ROOT.root()
 }
 
-/// The RFC 7515 A.3 key, which signs ES256, certified for `subject`.
+/// The RFC 7515 A.3 key, which signs ES256, certified by the root for `subject`.
 fn es256_signer(serial: u8, subject: &str) -> CertifiedSigner<Es256Signer> {
-    let leaf = certificate(serial, &name(subject), &es256_spki(), &[]);
-    CertifiedSigner::new(Es256Signer::rfc7515_a3(), vec![leaf])
+    ROOT.es256_signer(serial, subject, &[])
 }
 
-/// The RFC 8037 key, which signs EdDSA, certified for `subject`.
+/// The RFC 8037 key, which signs EdDSA, certified by the root for `subject`.
 fn eddsa_signer(serial: u8, subject: &str) -> CertifiedSigner<Ed25519Signer> {
-    let signer = Ed25519Signer::rfc8037();
-    let leaf = certificate(serial, &name(subject), &ed25519_spki(&signer.key), &[]);
-    CertifiedSigner::new(signer, vec![leaf])
+    ROOT.eddsa_signer(serial, subject, &[])
 }
 
 fn validator() -> SdJwtCredentialValidator<X509Resolver> {
@@ -279,6 +343,172 @@ async fn certificates_of_two_subjects_do_not_sign_one_sd_jwt_that_names_no_issue
     }
 }
 
+/// A CA the root certifies, whose name another CA can give one of its own.
+const ISSUING_CA: Ca = Ca {
+    seed: 44,
+    name: "Example Issuing CA",
+};
+
+/// Another root, trusted next to [`ROOT`] by [`two_anchors`].
+const OTHER_ROOT: Ca = Ca {
+    seed: 43,
+    name: "Other Root",
+};
+
+/// A validator trusting [`ROOT`] and [`OTHER_ROOT`].
+fn two_anchors() -> SdJwtCredentialValidator<X509Resolver> {
+    SdJwtCredentialValidator::new(
+        X509Resolver::new([root(), OTHER_ROOT.root()]).unwrap(),
+        DefaultVerifier,
+    )
+}
+
+fn is_mismatch(error: &SdJwtValidationError) -> bool {
+    matches!(
+        error,
+        SdJwtValidationError::CertificateSubjectMismatch {
+            first: 0,
+            second: 1
+        }
+    )
+}
+
+/// A subject name is unique among the certificates of one CA (RFC 5280 §4.1.2.6), not across
+/// CAs: the same name certified under another trust anchor is another party, and does not
+/// add a signature to the issuer's credential.
+#[tokio::test]
+async fn a_subject_name_under_another_trust_anchor_is_another_subject() {
+    let issuer = es256_signer(2, "Example Issuer");
+    // A CA under the other root, named as the root of the issuer.
+    let impostor_ca = Ca {
+        seed: 45,
+        name: ROOT.name,
+    };
+    let impostors = [
+        OTHER_ROOT.eddsa_signer(3, "Example Issuer", &[]),
+        impostor_ca.eddsa_signer(3, "Example Issuer", &[OTHER_ROOT.certify(2, &impostor_ca)]),
+    ];
+    for impostor in &impostors {
+        // Each chain validates, and its subject alone is the issuer of what it signs.
+        two_anchors()
+            .validate_json(&builder().sign_json(&[impostor]).await.unwrap(), &options())
+            .await
+            .unwrap();
+        let sd_jwt = builder().sign_json(&[&issuer, impostor]).await.unwrap();
+        for options in [
+            options(),
+            options().with_required_algorithms([ES256, EdDSA]),
+        ] {
+            let error = two_anchors()
+                .validate_json(&sd_jwt, &options)
+                .await
+                .unwrap_err();
+            assert!(is_mismatch(&error), "{error:?}");
+        }
+    }
+}
+
+/// Under one trust anchor, the same subject name from two issuing CAs is two subjects; from
+/// one CA, it is one, whatever keys that CA certified for it.
+#[tokio::test]
+async fn a_subject_is_named_by_the_ca_that_certifies_it() {
+    let issuing = [ROOT.certify(2, &ISSUING_CA)];
+    let other_ca = Ca {
+        seed: 46,
+        name: "Another Issuing CA",
+    };
+    let es256 = ISSUING_CA.es256_signer(3, "Example Issuer", &issuing);
+
+    let one_ca = builder()
+        .sign_json(&[
+            &es256,
+            &ISSUING_CA.eddsa_signer(4, "Example Issuer", &issuing),
+        ])
+        .await
+        .unwrap();
+    let two_cas = builder()
+        .sign_json(&[
+            &es256,
+            &other_ca.eddsa_signer(4, "Example Issuer", &[ROOT.certify(3, &other_ca)]),
+        ])
+        .await
+        .unwrap();
+    for options in [
+        options(),
+        options().with_required_algorithms([ES256, EdDSA]),
+    ] {
+        let validated = validator().validate_json(&one_ca, &options).await.unwrap();
+        assert!(
+            validated
+                .signatures
+                .iter()
+                .all(|result| verified(&result.outcome))
+        );
+        let error = validator()
+            .validate_json(&two_cas, &options)
+            .await
+            .unwrap_err();
+        assert!(is_mismatch(&error), "{error:?}");
+    }
+}
+
+/// A resolver that resolves keys with `X509Resolver` and does not forward
+/// `trust_anchor_at`.
+struct KeysOnly(X509Resolver);
+
+#[async_trait::async_trait]
+impl KeyResolver for KeysOnly {
+    async fn resolve_key(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.0.resolve_key(key, role).await
+    }
+
+    async fn resolve_key_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.0.resolve_key_at(key, role, now).await
+    }
+}
+
+/// One subject needs one trust anchor, which a composite resolver names and a resolver that
+/// does not answer `trust_anchor_at` does not.
+#[tokio::test]
+async fn one_subject_needs_a_resolver_that_names_the_trust_anchor() {
+    let sd_jwt = builder()
+        .sign_json(&[
+            &es256_signer(2, "Example Issuer"),
+            &eddsa_signer(3, "Example Issuer"),
+        ])
+        .await
+        .unwrap();
+    let resolver = || X509Resolver::new([root()]).unwrap();
+    let composite = SdJwtCredentialValidator::new(
+        CompositeKeyResolver::new()
+            .with(JwkResolver)
+            .with(resolver()),
+        DefaultVerifier,
+    );
+    composite.validate_json(&sd_jwt, &options()).await.unwrap();
+
+    let keys_only = SdJwtCredentialValidator::new(KeysOnly(resolver()), DefaultVerifier);
+    let error = keys_only
+        .validate_json(&sd_jwt, &options())
+        .await
+        .unwrap_err();
+    assert!(is_mismatch(&error), "{error:?}");
+    // One signature has one subject, whatever the resolver says of anchors.
+    keys_only
+        .validate_json(&sd_jwt, &accepting([ES256]))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn one_certified_key_does_not_count_twice() {
     let issuer = es256_signer(2, "Example Issuer");
@@ -396,7 +626,7 @@ fn certificates_have_one_subject_by_their_name_or_else_by_their_alternative_name
     let other_key = parse(certificate(
         4,
         &name("Example Issuer"),
-        &ed25519_spki(&root_key()),
+        &ed25519_spki(&ROOT.key()),
         &[],
     ));
     assert!(issuer.same_subject(&other_key));
@@ -425,4 +655,20 @@ fn certificates_have_one_subject_by_their_name_or_else_by_their_alternative_name
     assert!(!unnamed(9, &[]).same_subject(&unnamed(10, &[])));
     assert!(!a.same_subject(&with_names));
     assert!(!with_names.same_subject(&a));
+
+    // A name is unique among the certificates of one CA (RFC 5280 §4.1.2.6): the same name,
+    // or the same alternative names, from another CA is another subject.
+    let elsewhere = |subject: &[u8], extensions: &[Vec<u8>]| {
+        parse(OTHER_ROOT.issue(11, subject, &key, extensions))
+    };
+    let other_issuer = elsewhere(&name("Example Issuer"), &[]);
+    assert_eq!(other_issuer.subject(), issuer.subject());
+    assert!(!issuer.same_subject(&other_issuer));
+    assert!(!other_issuer.same_subject(&issuer));
+    let other_unnamed = elsewhere(
+        &no_name(),
+        &[subject_alt_name(&["issuer.example", "www.issuer.example"])],
+    );
+    assert!(!a.same_subject(&other_unnamed));
+    assert!(!other_unnamed.same_subject(&a));
 }

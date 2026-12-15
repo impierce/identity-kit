@@ -477,6 +477,31 @@ pub trait KeyResolver: Send + Sync {
         let _ = now;
         self.resolve_key(key, role).await
     }
+
+    /// The trust anchor `key`, a certificate chain, validates against for `role` at `now`:
+    /// the DER-encoded certificate this resolver trusts that the path from the first
+    /// certificate ends at. `None` for any other reference, for a chain this resolver does not
+    /// validate or that does not validate, and from a resolver that validates no chains, which
+    /// the default is.
+    ///
+    /// A subject name identifies a party only among the certificates of one CA (RFC 5280
+    /// §4.1.2.6), and two CAs under two trust anchors can give one name to two parties. A
+    /// validator that compares the subjects of two chains, such as the SD-JWT VC validator for
+    /// the signatures of an SD-JWT that names no issuer, compares their trust anchors too;
+    /// without an answer here it takes the two to be different parties.
+    ///
+    /// `X509Resolver` (feature `x509`) answers for the chains it resolves. A resolver that
+    /// wraps another one forwards this method, as it does
+    /// [`resolve_key_at`](Self::resolve_key_at).
+    async fn trust_anchor_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Option<Vec<u8>> {
+        let _ = (key, role, now);
+        None
+    }
 }
 
 /// The key of `jws`, `iss` being the issuer its claims name, for `role` at `now`: the first of
@@ -564,6 +589,15 @@ macro_rules! forward_key_resolver {
                 now: i64,
             ) -> Result<Jwk, KeyResolutionError> {
                 (**self).resolve_key_at(key, role, now).await
+            }
+
+            async fn trust_anchor_at(
+                &self,
+                key: &KeyReference,
+                role: KeyRole,
+                now: i64,
+            ) -> Option<Vec<u8>> {
+                (**self).trust_anchor_at(key, role, now).await
             }
         }
     )*};
@@ -823,6 +857,21 @@ impl KeyResolver for CompositeKeyResolver {
             }
         }
         Err(KeyResolutionError::unsupported(key))
+    }
+
+    /// The first answer of the resolvers, in the order they are tried.
+    async fn trust_anchor_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Option<Vec<u8>> {
+        for resolver in &self.resolvers {
+            if let Some(anchor) = resolver.trust_anchor_at(key, role, now).await {
+                return Some(anchor);
+            }
+        }
+        None
     }
 }
 

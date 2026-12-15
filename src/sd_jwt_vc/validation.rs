@@ -421,6 +421,14 @@ pub enum SdJwtValidationError {
     /// The SD-JWT names no issuer (`iss`), so its issuer is the subject of the certificate a
     /// signature comes with, and two signatures that count come with certificates of
     /// different subjects: no one party issued it.
+    ///
+    /// A subject name is unique only among the certificates of one CA (RFC 5280 §4.1.2.6):
+    /// one subject is one name
+    /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject))
+    /// from one CA, under one trust anchor. The same name from another CA, or from a CA of the
+    /// same name under another trust anchor, is another subject, and so is any certificate
+    /// for a resolver that does not name the trust anchor of a chain
+    /// ([`KeyResolver::trust_anchor_at`]).
     #[error(
         "signatures {first} and {second} are by certificates of different subjects, and the \
          SD-JWT names no issuer"
@@ -686,7 +694,8 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// - No two signatures that count are made with one key
     ///   ([`SdJwtValidationError::RepeatedKey`]), and all of them are by one party: the issuer
     ///   `iss` names, to whom every key must belong, or, for an SD-JWT without `iss`, the one
-    ///   subject of the certificates they come with
+    ///   subject of the certificates they come with: one subject name from one issuing CA,
+    ///   whose chains end at one trust anchor
     ///   ([`SdJwtValidationError::CertificateSubjectMismatch`]).
     ///
     /// The accepted algorithms alone do not say how many signatures hold. A verifier that
@@ -944,7 +953,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
                             // the issuer is the subject of a certificate: one subject.
                             if credential.issuer().is_none()
                                 && let Some((first, _, other, _)) = verified.first()
-                                && !same_subject(other, &issuer_key)
+                                && !self.same_subject(other, &issuer_key, time).await
                             {
                                 return Err(SdJwtValidationError::CertificateSubjectMismatch {
                                     first: *first,
@@ -1014,6 +1023,19 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
             .map_err(ValidationError::from)?;
         check_issuer(issuer, &reference, &key)?;
         Ok((reference, key))
+    }
+
+    /// Whether `a` and `b`, the references of two verified issuer keys of an SD-JWT that names
+    /// no issuer, are certificates of one subject: one name from one CA
+    /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)),
+    /// whose chains end at one trust anchor ([`KeyResolver::trust_anchor_at`]), at `time`.
+    async fn same_subject(&self, a: &KeyReference, b: &KeyReference, time: TimeOptions) -> bool {
+        if !same_leaf_subject(a, b) {
+            return false;
+        }
+        let now = time.now().unix_seconds();
+        let anchor = self.resolver.trust_anchor_at(a, KeyRole::Issuer, now).await;
+        anchor.is_some() && anchor == self.resolver.trust_anchor_at(b, KeyRole::Issuer, now).await
     }
 
     /// The holder's key `reference`, read from `cnf`, names: `cnf.jwk` as it is, since the
@@ -1486,10 +1508,11 @@ fn same_key(a: &Jwk, b: &Jwk) -> bool {
     }
 }
 
-/// Whether the certificates `a` and `b` start with, two `x5c` chains, have one subject
+/// Whether the certificates `a` and `b` start with, two `x5c` chains, have one subject name
+/// from one CA
 /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)).
 #[cfg(feature = "x509")]
-fn same_subject(a: &KeyReference, b: &KeyReference) -> bool {
+fn same_leaf_subject(a: &KeyReference, b: &KeyReference) -> bool {
     let leaf = |reference: &KeyReference| match reference {
         KeyReference::X509Chain(chain) => chain
             .first()
@@ -1505,7 +1528,7 @@ fn same_subject(a: &KeyReference, b: &KeyReference) -> bool {
 /// Without the `x509` feature no key binds to an SD-JWT that names no issuer
 /// ([`KeyReference::binds_to`]), so no two signatures of one verify.
 #[cfg(not(feature = "x509"))]
-fn same_subject(_: &KeyReference, _: &KeyReference) -> bool {
+fn same_leaf_subject(_: &KeyReference, _: &KeyReference) -> bool {
     false
 }
 

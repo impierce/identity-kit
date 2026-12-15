@@ -200,6 +200,11 @@ impl X509Resolver {
     ///
     /// An [`X509Error`] naming the first check of the [type documentation](Self) that fails.
     pub fn validate(&self, chain: &[Vec<u8>], now: i64) -> Result<Jwk, X509Error> {
+        self.validate_path(chain, now).map(|(key, _)| key)
+    }
+
+    /// [`validate`](Self::validate), with the trust anchor the path ends at.
+    fn validate_path(&self, chain: &[Vec<u8>], now: i64) -> Result<(Jwk, &Anchor), X509Error> {
         let (leaf_der, intermediates) = chain.split_first().ok_or(X509Error::EmptyChain)?;
         if chain.len() > Self::MAX_CHAIN_LENGTH {
             return Err(X509Error::ChainTooLong {
@@ -243,7 +248,7 @@ impl X509Resolver {
                     return Err(webpki::Error::EndEntityUsedAsCa);
                 }
             }
-            anchor_validity(path.anchor(), anchors.iter().zip(&self.anchors), now)
+            anchor_validity(path.anchor(), anchors.iter().zip(&self.anchors), now).map(|_| ())
         };
         let intermediates: Vec<CertificateDer<'_>> = intermediates
             .iter()
@@ -252,7 +257,7 @@ impl X509Resolver {
         let leaf_der = CertificateDer::from(leaf_der.as_slice());
         let end_entity =
             EndEntityCert::try_from(&leaf_der).map_err(|e| X509Error::invalid_certificate(0, e))?;
-        end_entity
+        let path = end_entity
             .verify_for_usage(
                 webpki::ALL_VERIFICATION_ALGS,
                 &anchors,
@@ -263,11 +268,13 @@ impl X509Resolver {
                 Some(&check_path),
             )
             .map_err(|e| X509Error::PathValidation(Box::new(e)))?;
+        let anchor = anchor_validity(path.anchor(), anchors.iter().zip(&self.anchors), now)
+            .map_err(|e| X509Error::PathValidation(Box::new(e)))?;
 
         if !leaf.may_sign_tokens() {
             return Err(X509Error::KeyUsage);
         }
-        leaf.public_key()
+        Ok((leaf.public_key()?, anchor))
     }
 }
 
@@ -307,20 +314,33 @@ impl KeyResolver for X509Resolver {
             other => Err(KeyResolutionError::unsupported(other)),
         }
     }
+
+    /// The first of the configured certificates of the anchor the path ends at that is
+    /// valid at `now`: one anchor has one answer, however many certificates of its name, key
+    /// and name constraints are configured.
+    async fn trust_anchor_at(&self, key: &KeyReference, _: KeyRole, now: i64) -> Option<Vec<u8>> {
+        match key {
+            KeyReference::X509Chain(chain) => self
+                .validate_path(chain, now)
+                .ok()
+                .map(|(_, anchor)| anchor.der.to_vec()),
+            _ => None,
+        }
+    }
 }
 
-/// Whether a certificate configured as the trust anchor `used` is valid at `now`; the error
-/// of the last one that is not, otherwise.
+/// The first certificate configured as the trust anchor `used` that is valid at `now`; the
+/// error of the last one that is not, otherwise.
 ///
 /// `rustls-webpki` reads a trust anchor as a name, a key and name constraints, without a
 /// validity period, so `used` stands for every configured certificate with those three alike.
 /// A certificate with the same name and key and other constraints is another anchor, which
 /// the path was not verified under: it lends this one no validity.
-fn anchor_validity<'a>(
+fn anchor_validity<'a, 'b>(
     used: &TrustAnchor<'_>,
-    configured: impl IntoIterator<Item = (&'a TrustAnchor<'a>, &'a Anchor)>,
+    configured: impl IntoIterator<Item = (&'b TrustAnchor<'b>, &'a Anchor)>,
     now: i64,
-) -> Result<(), webpki::Error> {
+) -> Result<&'a Anchor, webpki::Error> {
     let mut error = webpki::Error::UnknownIssuer;
     for (anchor, certificate) in configured {
         if anchor.subject != used.subject
@@ -330,7 +350,7 @@ fn anchor_validity<'a>(
             continue;
         }
         match outside_validity(now, certificate.not_before, certificate.not_after) {
-            None => return Ok(()),
+            None => return Ok(certificate),
             Some(outside) => error = outside,
         }
     }
@@ -409,6 +429,7 @@ pub struct X509Certificate {
     subject_der: Vec<u8>,
     alternative_names: BTreeSet<Vec<u8>>,
     issuer: String,
+    issuer_der: Vec<u8>,
     self_issued: bool,
     ca: bool,
     dns_names: Vec<String>,
@@ -471,6 +492,7 @@ impl X509Certificate {
             subject_der: tbs.subject().to_der()?,
             alternative_names,
             issuer: tbs.issuer().to_string(),
+            issuer_der: tbs.issuer().to_der()?,
             self_issued: tbs.subject().to_der()? == tbs.issuer().to_der()?,
             ca,
             dns_names,
@@ -494,18 +516,24 @@ impl X509Certificate {
         &self.subject
     }
 
-    /// Whether this certificate and `other` are issued to one subject: their subject
-    /// distinguished names are equal byte for byte, as RFC 5280 §7.1 lets a comparison be
-    /// done that knows no more than the encoding. A certificate with an empty subject is
-    /// identified by its Subject Alternative Name extension (RFC 5280 §4.1.2.6): two such
-    /// certificates have one subject when they carry the same set of names, and at least
-    /// one.
+    /// Whether this certificate and `other` are issued to one subject by one CA: their
+    /// issuer distinguished names are equal, and so are their subject distinguished names.
+    /// Names are compared byte for byte, as RFC 5280 §7.1 lets a comparison be done that
+    /// knows no more than the encoding. A certificate with an empty subject is identified by
+    /// its Subject Alternative Name extension (RFC 5280 §4.1.2.6): two such certificates have
+    /// one subject when they carry the same set of names, and at least one.
+    ///
+    /// A subject name is unique among the certificates of one CA (RFC 5280 §4.1.2.6), and
+    /// only there: another CA can give it to another party, so the same subject from two
+    /// issuers is two subjects. Neither can a name tell two CAs apart that have one name under
+    /// two trust anchors: whoever trusts several anchors compares the anchors the chains end
+    /// at as well ([`KeyResolver::trust_anchor_at`]).
     ///
     /// Nothing is verified: two certificates anyone made can say they have one subject.
     pub fn same_subject(&self, other: &Self) -> bool {
         // An empty `RDNSequence`.
         const EMPTY: [u8; 2] = [0x30, 0x00];
-        if self.subject_der != other.subject_der {
+        if self.issuer_der != other.issuer_der || self.subject_der != other.subject_der {
             return false;
         }
         self.subject_der != EMPTY
@@ -902,7 +930,8 @@ mod tests {
             [(&unconstrained, &expired), (&unconstrained, &current)],
             [(&unconstrained, &current), (&unconstrained, &expired)],
         ] {
-            assert!(anchor_validity(&unconstrained, configured, now).is_ok());
+            let valid = anchor_validity(&unconstrained, configured, now).unwrap();
+            assert_eq!((valid.not_before, valid.not_after), (150, 300));
         }
         // An anchor that is not configured, by its name or by its key.
         let other = TrustAnchor {
@@ -923,6 +952,7 @@ mod tests {
             subject_der: Vec::new(),
             alternative_names: BTreeSet::new(),
             issuer: "CN=ca".to_owned(),
+            issuer_der: Vec::new(),
             self_issued: false,
             ca: false,
             dns_names: dns_names.iter().map(|&name| name.to_owned()).collect(),

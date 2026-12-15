@@ -111,9 +111,17 @@ validator.
      two signatures;
    - all of them are by one party. With `iss`, every key must belong to that issuer. Without
      `iss`, the issuer is the subject of the certificate a signature comes with (SD-JWT VC
-     §3.5), and the leaf certificates of the signatures that count must have one subject: an
-     equal distinguished name, or, when the name is empty, the same subject alternative names
-     (`SdJwtValidationError::CertificateSubjectMismatch`);
+     §3.5), and the leaf certificates of the signatures that count must have one subject
+     (`SdJwtValidationError::CertificateSubjectMismatch`). A subject name is unique only among
+     the certificates of one CA (RFC 5280 §4.1.2.6), so one subject is one name from one CA
+     under one trust anchor: an equal subject distinguished name, or, when it is empty, the
+     same subject alternative names; an equal issuer distinguished name; and chains that end at
+     one trust anchor. A name alone would let a party certified under one trusted root add a
+     signature, under the name of an issuer certified under another, to that issuer's
+     credential. The trust anchor comes from the resolver, through the provided method
+     `KeyResolver::trust_anchor_at`, which `X509Resolver` answers and the wrappers of the crate
+     forward, as for `resolve_key_at` (ADR 0008). A resolver that does not answer it names no
+     trust anchor, and its signatures without `iss` are never taken to be by one party;
    - what needs no key is checked for every signature that counts before the first key is
      looked up. The keys are then resolved in the order of the serialization, up to the first
      signature that fails; the ones after it are reported as not examined. A refused SD-JWT so
