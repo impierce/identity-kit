@@ -15,8 +15,11 @@
 //!    [`CredentialV2`](crate::vc::CredentialV2) with its registered claims agreeing with it).
 //! 2. The issuer-signed JWT is signed in an accepted algorithm
 //!    ([`SdJwtValidationOptions::accepted_algorithms`]: every algorithm unless the options
-//!    list some), which is decided before any key is looked up
-//!    ([`ValidationError::DisallowedAlgorithm`]). Its header names its key ([`KeyReference::candidates`], with
+//!    list some). This is decided before step 1 for an SD-JWT that is yet to be parsed
+//!    ([`validate`](SdJwtCredentialValidator::validate),
+//!    [`validate_v2`](SdJwtCredentialValidator::validate_v2)): for one in another algorithm
+//!    the `typ`, the disclosures and the payload are not read, no key is looked up and nothing
+//!    is verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key ([`KeyReference::candidates`], with
 //!    the issuer, `iss` or the credential's `issuer`, as `iss`): a `kid` that is a DID URL of
 //!    the form `did:…#fragment` (a path or DID parameters such as `versionId` are refused, as
 //!    in the JWT validators, ADR 0004), a `#fragment` relative to a DID issuer, an `x5c`
@@ -84,16 +87,16 @@ pub struct KeyBindingOptions {
     pub time: TimeOptions,
     /// How old it may be, if bounded.
     pub max_age: Option<Duration>,
-    /// The algorithms the key binding JWT may be signed in; every algorithm by default. One
-    /// signed in another fails with
-    /// [`SdJwtValidationError::DisallowedKeyBindingAlgorithm`] before the holder's key is
-    /// resolved.
+    /// The algorithms the key binding JWT may be signed in, by the holder; every algorithm by
+    /// default. One signed in another fails with
+    /// [`SdJwtValidationError::DisallowedKeyBindingAlgorithm`]: the holder's key is not
+    /// resolved and the signature not verified.
     ///
-    /// The list is apart from [`SdJwtValidationOptions::accepted_algorithms`] because the two
-    /// signatures are made by different parties with different keys: the issuer signs the
-    /// issuer-signed JWT, the holder the key binding JWT. OpenID4VP
-    /// lets a verifier announce them apart too, as `sd-jwt_alg_values` and
-    /// `kb-jwt_alg_values`.
+    /// The list governs the key binding JWT alone. It is apart from
+    /// [`SdJwtValidationOptions::accepted_algorithms`] because the two signatures are made by
+    /// different parties with different keys: the issuer signs the issuer-signed JWT, the
+    /// holder the key binding JWT. OpenID4VP lets a verifier announce them apart too, as
+    /// `sd-jwt_alg_values` and `kb-jwt_alg_values`.
     pub accepted_algorithms: AcceptedAlgorithms,
 }
 
@@ -124,14 +127,15 @@ impl KeyBindingOptions {
         self
     }
 
-    /// These options accepting a key binding JWT signed in one of `algorithms` only, and none
-    /// when `algorithms` is empty ([`AcceptedAlgorithms::only`]).
+    /// These options accepting a key binding JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the key binding JWT
+    /// alone; the issuer-signed JWT has
+    /// [`SdJwtValidationOptions::with_accepted_algorithms`].
     #[must_use]
-    pub fn with_accepted_algorithms(
-        mut self,
-        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
-    ) -> Self {
-        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
         self
     }
 }
@@ -178,10 +182,14 @@ pub struct SdJwtValidationOptions {
     /// default. A token without `typ` is always accepted there. An SD-JWT VC's `typ` is fixed
     /// by its specification and not affected.
     pub additional_typ: BTreeSet<String>,
-    /// The algorithms the issuer-signed JWT may be signed in; every algorithm by default. One
-    /// signed in another fails with [`ValidationError::DisallowedAlgorithm`] before the
-    /// issuer's key is resolved. The key binding JWT has a list of its own,
-    /// [`KeyBindingOptions::accepted_algorithms`].
+    /// The algorithms the issuer-signed JWT may be signed in, by the issuer; every algorithm
+    /// by default. One signed in another fails with [`ValidationError::DisallowedAlgorithm`]:
+    /// the issuer's key is not resolved and the signature not verified.
+    ///
+    /// The list governs the issuer-signed JWT alone. The key binding JWT, which the holder
+    /// signs, has a list of its own, [`KeyBindingOptions::accepted_algorithms`]; the token a
+    /// status check fetches is signed by its own party and held to the list of that check
+    /// (for a Token Status List, `StatusListCheck::with_accepted_algorithms`).
     pub accepted_algorithms: AcceptedAlgorithms,
 }
 
@@ -236,15 +244,15 @@ impl SdJwtValidationOptions {
         self
     }
 
-    /// These options accepting an issuer-signed JWT signed in one of `algorithms` only, and
-    /// none when `algorithms` is empty ([`AcceptedAlgorithms::only`]). The key binding JWT is
-    /// not held to this list; see [`KeyBindingOptions::accepted_algorithms`].
+    /// These options accepting an issuer-signed JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the issuer-signed JWT
+    /// alone: the key binding JWT has [`KeyBindingOptions::with_accepted_algorithms`], a
+    /// status list token the list of its status check.
     #[must_use]
-    pub fn with_accepted_algorithms(
-        mut self,
-        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
-    ) -> Self {
-        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
         self
     }
 }
@@ -268,7 +276,8 @@ pub enum SdJwtValidationError {
     Validation(#[from] ValidationError),
     /// The key binding JWT is signed in an algorithm
     /// [`KeyBindingOptions::accepted_algorithms`] does not list. The holder's key was not
-    /// resolved and the signature not verified.
+    /// resolved and the signature not verified. The algorithm is one this crate knows: an
+    /// SD-JWT whose key binding JWT names another does not parse.
     #[error("key binding JWT algorithm `{0}` is not accepted")]
     DisallowedKeyBindingAlgorithm(JwsAlgorithm),
     /// Key binding is required and the SD-JWT carries no key binding JWT.
@@ -391,6 +400,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         sd_jwt: &SdJwt,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtVc, SdJwtValidationError> {
+        check_issuer_signed_algorithm(sd_jwt, options)?;
         let credential = SdJwtVc::from_sd_jwt(sd_jwt.clone())?;
         self.validate_credential(credential, options).await
     }
@@ -463,6 +473,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         sd_jwt: &SdJwt,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtCredentialV2, SdJwtValidationError> {
+        check_issuer_signed_algorithm(sd_jwt, options)?;
         let credential =
             SdJwtCredentialV2::from_sd_jwt_with(sd_jwt.clone(), &options.additional_typ)?;
         self.validate_credential_v2(credential, options).await
@@ -698,6 +709,19 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         time: TimeOptions,
     ) -> Result<(), SdJwtValidationError> {
         Ok(check_statuses(self.status.as_deref(), statuses, policy, time).await?)
+    }
+}
+
+/// Holds the algorithm of the issuer-signed JWT of `sd_jwt` to the list of `options`, on its
+/// header alone: before the `typ` is looked at and the disclosures are processed.
+pub(crate) fn check_issuer_signed_algorithm(
+    sd_jwt: &SdJwt,
+    options: &SdJwtValidationOptions,
+) -> Result<(), ValidationError> {
+    // A header that does not decode is reported by the parsing that follows.
+    match sd_jwt.jwt().decode() {
+        Ok(jws) => check_algorithm(jws.alg(), &options.accepted_algorithms),
+        Err(_) => Ok(()),
     }
 }
 

@@ -340,7 +340,9 @@ pub enum IssuerBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct JwtValidationOptions {
-    /// The algorithms accepted; every algorithm when empty.
+    /// The algorithms accepted; every algorithm when empty. (The
+    /// [`AcceptedAlgorithms`](crate::jose::AcceptedAlgorithms) of the credential validators is
+    /// the other way around: an empty list there accepts nothing.)
     pub algorithms: BTreeSet<JwsAlgorithm>,
     /// The header `typ` the token must have, if any.
     pub typ: Option<String>,
