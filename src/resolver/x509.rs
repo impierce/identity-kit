@@ -13,7 +13,9 @@ use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnch
 use sha2::{Digest as _, Sha256};
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter};
 use x509_cert::Certificate;
-use x509_cert::der::{Decode as _, Encode as _};
+use x509_cert::der::asn1::BitStringRef;
+use x509_cert::der::oid::AssociatedOid as _;
+use x509_cert::der::{Decode as _, Encode as _, Tag};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
     AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAltName, SubjectKeyIdentifier,
@@ -68,7 +70,10 @@ const ML_DSA: [&str; 3] = [
 ///    certificates.
 /// 2. Every certificate of the chain reads as one, and the leaf is not self-issued (its
 ///    subject is not its issuer), which HAIP requires of every `x5c` it defines: "The X.509
-///    certificate signing the request MUST NOT be self-signed."
+///    certificate signing the request MUST NOT be self-signed." A `keyUsage` extension is
+///    read as DER has it: one with a bit set among the unused bits of its BIT STRING (X.690
+///    §11.2.1), or after `decipherOnly`, the last bit RFC 5280 defines, does not read, in a
+///    certificate of the chain or in a trust anchor.
 /// 3. A path from the leaf to a trust anchor validates, at the validation time: each
 ///    signature, each validity period, `basicConstraints` and the path length, name
 ///    constraints on DNS names, and no critical extension that is not understood. The
@@ -88,8 +93,9 @@ const ML_DSA: [&str; 3] = [
 ///    `secp256k1`), Ed25519, RSA of at least 2048 bits, or ML-DSA-44, ML-DSA-65 or ML-DSA-87
 ///    (feature `ml-dsa`), which resolves to an `AKP` key whose `alg` is its parameter set.
 ///
-/// Certificates are signed with ECDSA on P-256 or P-384, Ed25519, or RSA from 2048 bits, with
-/// SHA-256, SHA-384 or SHA-512. SHA-1, P-521 and Brainpool curves are refused.
+/// Certificates are signed with ECDSA on P-256 or P-384 with SHA-256 or SHA-384, with
+/// Ed25519, or with RSA from 2048 bits (PKCS #1 v1.5 or PSS) with SHA-256, SHA-384 or
+/// SHA-512. SHA-1, P-521 and Brainpool curves are refused.
 ///
 /// With the `ml-dsa` feature, certificates are also signed with ML-DSA-44, ML-DSA-65 or
 /// ML-DSA-87 as RFC 9881 has it: pure ML-DSA with the empty context string, by a key of the
@@ -97,6 +103,9 @@ const ML_DSA: [&str; 3] = [
 /// mix these with the algorithms above, in either direction. HashML-DSA, which RFC 9881 §8.3
 /// keeps out of certificates, is refused, as a key and as a signature. Without the feature,
 /// a chain with an ML-DSA key or signature in its path is refused.
+///
+/// These algorithms are named one by one, and are all there is: the set does not grow with
+/// the cryptographic backends another crate of the build enables in `rustls-webpki`.
 ///
 /// # What is not checked
 ///
@@ -159,13 +168,15 @@ impl X509Resolver {
     /// Each anchor must be a CA certificate, one whose `basicConstraints` say `cA` and whose
     /// `keyUsage`, if it has one, asserts `keyCertSign`: whoever holds the key of an anchor
     /// can issue certificates this resolver accepts, so a certificate that signs credentials
-    /// is refused as an anchor. A resolver without anchors
-    /// refuses every chain.
+    /// is refused as an anchor. With the `ml-dsa` feature, an anchor with an ML-DSA key must
+    /// also assert none of the usages RFC 9881 §5 forbids for one. One anchor that is refused
+    /// refuses them all. A resolver without anchors refuses every chain.
     ///
     /// # Errors
     ///
-    /// [`X509Error::InvalidCertificate`] when an anchor is not a certificate, and
-    /// [`X509Error::TrustAnchorNotCa`] when it is not a CA certificate.
+    /// [`X509Error::InvalidCertificate`] when an anchor is not a certificate,
+    /// [`X509Error::TrustAnchorNotCa`] when it is not a CA certificate, and
+    /// [`X509Error::TrustAnchorKeyUsage`] when its key usage is not one its ML-DSA key may have.
     pub fn new<I, C>(anchors: I) -> Result<Self, X509Error>
     where
         I: IntoIterator<Item = C>,
@@ -180,8 +191,11 @@ impl X509Resolver {
                     .map_err(|e| X509Error::invalid_certificate(index, e))?;
                 webpki::anchor_from_trusted_cert(&der)
                     .map_err(|e| X509Error::invalid_certificate(index, e))?;
-                if !certificate.may_issue() {
+                if !certificate.is_ca_certificate() {
                     return Err(X509Error::TrustAnchorNotCa { index });
+                }
+                if !certificate.key_usage_fits_key {
+                    return Err(X509Error::TrustAnchorKeyUsage { index });
                 }
                 Ok(Anchor {
                     der,
@@ -277,7 +291,7 @@ impl X509Resolver {
             EndEntityCert::try_from(&leaf_der).map_err(|e| X509Error::invalid_certificate(0, e))?;
         end_entity
             .verify_for_usage(
-                &signature_algorithms(),
+                SIGNATURE_ALGORITHMS,
                 &anchors,
                 &intermediates,
                 time,
@@ -381,18 +395,37 @@ fn outside_validity(now: i64, not_before: i64, not_after: i64) -> Option<webpki:
     }
 }
 
-/// The algorithms a certificate of a path may be signed with: those of `rustls-webpki`, and
-/// with the `ml-dsa` feature those of RFC 9881.
-fn signature_algorithms() -> Vec<&'static dyn SignatureVerificationAlgorithm> {
-    let algorithms = webpki::ALL_VERIFICATION_ALGS.iter().copied();
+/// The algorithms a certificate of a path may be signed with, each one named: ECDSA on P-256
+/// or P-384 with SHA-256 or SHA-384, Ed25519, and RSA from 2048 bits with PKCS #1 v1.5 or PSS
+/// and SHA-256, SHA-384 or SHA-512, which `rustls-webpki` verifies with `ring`; with the
+/// `ml-dsa` feature, those of RFC 9881 too, which this crate verifies.
+///
+/// `webpki::ALL_VERIFICATION_ALGS` is not this list: it holds the algorithms of every backend
+/// the build enables in `rustls-webpki`, whichever crate asked for it, so what a resolver
+/// accepts would follow the dependencies of the application.
+static SIGNATURE_ALGORITHMS: &[&dyn SignatureVerificationAlgorithm] = &[
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P256_SHA384,
+    webpki::ring::ECDSA_P384_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+    webpki::ring::ED25519,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_3072_8192_SHA384,
+    webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
     #[cfg(feature = "ml-dsa")]
-    let algorithms = algorithms.chain(
-        ML_DSA_SIGNATURES
-            .iter()
-            .map(|algorithm| algorithm as &dyn SignatureVerificationAlgorithm),
-    );
-    algorithms.collect()
-}
+    &ML_DSA_SIGNATURES[0],
+    #[cfg(feature = "ml-dsa")]
+    &ML_DSA_SIGNATURES[1],
+    #[cfg(feature = "ml-dsa")]
+    &ML_DSA_SIGNATURES[2],
+];
 
 /// ML-DSA as the signature algorithm of a certificate (RFC 9881 §3), which `rustls-webpki`
 /// verifies a path with next to its own algorithms. The signature is pure ML-DSA over the
@@ -562,7 +595,7 @@ impl X509Certificate {
             .get_extension::<AuthorityKeyIdentifier>()?
             .and_then(|(_, identifier)| identifier.key_identifier)
             .map(|identifier| identifier.as_bytes().to_vec());
-        let key_usage = tbs.get_extension::<KeyUsage>()?.map(|(_, usage)| usage);
+        let key_usage = key_usage(tbs)?;
         // "ML-DSA subject public keys cannot be used to establish keys or encrypt data, so the
         // keyUsage extension MUST NOT have any of the following bits set" (RFC 9881 §5). Without
         // the `ml-dsa` feature no key is used as an ML-DSA key, and the rule is not applied.
@@ -797,10 +830,16 @@ impl X509Certificate {
         }))
     }
 
-    /// Whether this certificate may issue others: a CA whose `keyUsage`, if it has one,
-    /// asserts `keyCertSign` (RFC 5280 §4.2.1.3, §6.1.4) and is one its key may have.
+    /// Whether this is a CA certificate: one whose `basicConstraints` say `cA` and whose
+    /// `keyUsage`, if it has one, asserts `keyCertSign` (RFC 5280 §4.2.1.3, §6.1.4).
+    fn is_ca_certificate(&self) -> bool {
+        self.ca && self.key_usage.is_none_or(|usage| usage.key_cert_sign)
+    }
+
+    /// Whether this certificate may issue others: a CA certificate whose `keyUsage`, if it has
+    /// one, is one its key may have.
     fn may_issue(&self) -> bool {
-        self.ca && self.key_usage.is_none_or(|usage| usage.key_cert_sign) && self.key_usage_fits_key
+        self.is_ca_certificate() && self.key_usage_fits_key
     }
 
     /// Whether this certificate's `keyUsage`, if it has one, lets its key sign a token:
@@ -823,6 +862,40 @@ impl fmt::Debug for X509Certificate {
             .field("not_after", &self.not_after)
             .finish_non_exhaustive()
     }
+}
+
+/// The `keyUsage` extension of a certificate, if it has one (RFC 5280 §4.2.1.3).
+///
+/// Every check of a key usage reads single bits, so two readers must not see different bits
+/// in one extension. The BIT STRING is therefore read as DER has it, and refused otherwise:
+///
+/// - Its unused bits are zero (X.690 §11.2.1). A decoder that ignores them reads a bit set
+///   there as absent, another one reads it as asserted.
+/// - No bit after `decipherOnly`, the last of the nine RFC 5280 defines, is set: a certificate
+///   that asserts a tenth usage asserts one nothing here can judge.
+///
+/// Trailing zero bits, which DER removes from a named bit list (X.690 §11.2.2), say the same
+/// to every reader and are accepted, up to the 16 bits `x509-cert` reads.
+fn key_usage(tbs: &x509_cert::TbsCertificate) -> Result<Option<KeyUsage>, x509_cert::der::Error> {
+    // An error for an extension that occurs twice, so the one read below is the only one.
+    let Some((_, usage)) = tbs.get_extension::<KeyUsage>()? else {
+        return Ok(None);
+    };
+    for extension in tbs.extensions().into_iter().flatten() {
+        if extension.extn_id != KeyUsage::OID {
+            continue;
+        }
+        let bits = BitStringRef::from_der(extension.extn_value.as_bytes())?;
+        let octets = bits.raw_bytes();
+        let unused = octets
+            .last()
+            .map_or(0, |last| last & !(0xff << bits.unused_bits()));
+        let undefined = octets.get(1).map_or(0, |second| second & 0x7f);
+        if unused != 0 || undefined != 0 {
+            return Err(Tag::BitString.value_error().into());
+        }
+    }
+    Ok(Some(usage))
 }
 
 /// The JWK of a DER-encoded `SubjectPublicKeyInfo`, whatever its algorithm.
@@ -930,10 +1003,18 @@ pub enum X509Error {
     /// wrong signature, an expired certificate, a CA constraint. The source says which.
     #[error("the certificate chain does not validate: {0}")]
     PathValidation(#[source] Box<dyn Error + Send + Sync>),
-    /// A trust anchor is not a CA certificate, or its `keyUsage` lacks `keyCertSign` or
-    /// asserts a usage RFC 9881 §5 forbids for its ML-DSA key.
+    /// A trust anchor is not a CA certificate, or its `keyUsage` lacks `keyCertSign`.
     #[error("trust anchor {index} is not a CA certificate")]
     TrustAnchorNotCa {
+        /// The index of the anchor among those given.
+        index: usize,
+    },
+    /// A trust anchor is a CA certificate with an ML-DSA key whose `keyUsage` asserts
+    /// `keyEncipherment`, `dataEncipherment`, `keyAgreement`, `encipherOnly` or `decipherOnly`,
+    /// which RFC 9881 §5 forbids for such a key. Only with the `ml-dsa` feature: without it no
+    /// key is used as an ML-DSA key.
+    #[error("trust anchor {index} has an ML-DSA key and a key usage RFC 9881 forbids for it")]
+    TrustAnchorKeyUsage {
         /// The index of the anchor among those given.
         index: usize,
     },
@@ -1202,6 +1283,9 @@ mod tests {
         assert!(with(true, true, issues).may_issue());
         assert!(!with(false, false, signs).may_sign_tokens());
         assert!(!with(false, true, issues).may_issue());
+        // It is a CA certificate all the same: what is wrong with it is its key usage.
+        assert!(with(false, true, issues).is_ca_certificate());
+        assert!(!with(true, false, issues).is_ca_certificate());
     }
 
     /// The algorithm identifiers of RFC 9881 §2, as `rustls-webpki` compares them: the DER
@@ -1221,6 +1305,142 @@ mod tests {
             assert_eq!(signature.set, set);
             assert_eq!(signature.public_key_alg_id().as_ref(), oid);
             assert_eq!(signature.signature_alg_id().as_ref(), oid);
+        }
+    }
+
+    /// The algorithms a path is verified with, by what `rustls-webpki` selects one with: the
+    /// algorithm identifier of the issuer's key and that of the signature. They are the ones
+    /// the type documentation names and no others, so neither a backend the build enables in
+    /// `rustls-webpki` nor a new version of it changes what a resolver accepts.
+    #[test]
+    fn signature_algorithms_are_the_named_ones() {
+        use x509_cert::der::asn1::ObjectIdentifier;
+
+        let oid = |dotted: &str| ObjectIdentifier::new(dotted).unwrap().to_der().unwrap();
+        let tlv = |tag: u8, content: &[u8]| {
+            let length = u8::try_from(content.len()).unwrap();
+            assert!(length < 0x80);
+            [&[tag, length], content].concat()
+        };
+        let null = [0x05, 0x00];
+        let ec = |curve: &str| [oid(EC_PUBLIC_KEY), oid(curve)].concat();
+        let rsa = [&oid(RSA_ENCRYPTION)[..], &null].concat();
+        // `ecdsa-with-SHA256` and `ecdsa-with-SHA384` (RFC 5758 §3.2).
+        let (ecdsa_sha256, ecdsa_sha384) = (oid("1.2.840.10045.4.3.2"), oid("1.2.840.10045.4.3.3"));
+        // `sha256WithRSAEncryption`, `sha384WithRSAEncryption` and `sha512WithRSAEncryption`
+        // (RFC 4055 §5), whose parameters are NULL, or absent as some CAs write them.
+        let pkcs1 = |arc: u8| oid(&format!("1.2.840.113549.1.1.{arc}"));
+        let pkcs1_null = |arc: u8| [&pkcs1(arc)[..], &null].concat();
+        // `id-RSASSA-PSS` with the hash, MGF1 with the same hash, and a salt as long as the
+        // hash (RFC 4055 §3.1), under an `rsaEncryption` key.
+        let pss = |hash: &str, salt: u8| {
+            let hash = tlv(0x30, &[&oid(hash)[..], &null].concat());
+            let mgf1 = tlv(0x30, &[oid("1.2.840.113549.1.1.8"), hash.clone()].concat());
+            let parameters = [
+                tlv(0xa0, &hash),
+                tlv(0xa1, &mgf1),
+                tlv(0xa2, &[0x02, 0x01, salt]),
+            ];
+            [
+                oid("1.2.840.113549.1.1.10"),
+                tlv(0x30, &parameters.concat()),
+            ]
+            .concat()
+        };
+        let (sha256, sha384, sha512) = (
+            "2.16.840.1.101.3.4.2.1",
+            "2.16.840.1.101.3.4.2.2",
+            "2.16.840.1.101.3.4.2.3",
+        );
+        #[cfg_attr(
+            not(feature = "ml-dsa"),
+            expect(
+                unused_mut,
+                reason = "the ML-DSA algorithms are added with their feature"
+            )
+        )]
+        let mut named = vec![
+            (ec(SECP256R1), ecdsa_sha256.clone()),
+            (ec(SECP256R1), ecdsa_sha384.clone()),
+            (ec(SECP384R1), ecdsa_sha256),
+            (ec(SECP384R1), ecdsa_sha384),
+            (oid(ED25519), oid(ED25519)),
+            (rsa.clone(), pkcs1_null(11)),
+            (rsa.clone(), pkcs1_null(12)),
+            (rsa.clone(), pkcs1_null(13)),
+            (rsa.clone(), pkcs1(11)),
+            (rsa.clone(), pkcs1(12)),
+            (rsa.clone(), pkcs1(13)),
+            // SHA-384 once more, by the algorithm that asks for a key of 3072 bits: the two
+            // differ in the keys they take, not in their identifiers.
+            (rsa.clone(), pkcs1_null(12)),
+            (rsa.clone(), pss(sha256, 32)),
+            (rsa.clone(), pss(sha384, 48)),
+            (rsa, pss(sha512, 64)),
+        ];
+        #[cfg(feature = "ml-dsa")]
+        named.extend(ML_DSA.map(|ml_dsa| (oid(ml_dsa), oid(ml_dsa))));
+
+        let passed: Vec<(Vec<u8>, Vec<u8>)> = SIGNATURE_ALGORITHMS
+            .iter()
+            .map(|algorithm| {
+                (
+                    algorithm.public_key_alg_id().as_ref().to_vec(),
+                    algorithm.signature_alg_id().as_ref().to_vec(),
+                )
+            })
+            .collect();
+        assert_eq!(passed, named);
+    }
+
+    /// RFC 9881 Appendix C.3 through what the resolver hands `rustls-webpki`: the signature
+    /// of each example certificate, which the RFC's authors made, verifies under the key the
+    /// certificate certifies with the one algorithm its identifiers select, and with no other.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn rfc9881_example_certificates_verify_as_certificate_signatures() {
+        let certificates = [
+            include_str!("../../tests/vectors/rfc9881/ml_dsa_44_certificate.pem"),
+            include_str!("../../tests/vectors/rfc9881/ml_dsa_65_certificate.pem"),
+            include_str!("../../tests/vectors/rfc9881/ml_dsa_87_certificate.pem"),
+        ];
+        for (pem, own) in certificates.iter().zip(&ML_DSA_SIGNATURES) {
+            let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            let certificate = Certificate::from_der(&der).unwrap();
+            let tbs = certificate.tbs_certificate();
+            let message = tbs.to_der().unwrap();
+            let key = tbs.subject_public_key_info().subject_public_key.raw_bytes();
+            let signature = certificate.signature().raw_bytes();
+            // As `rustls-webpki` compares them: the content of each `AlgorithmIdentifier`.
+            let content = |identifier: Vec<u8>| identifier[2..].to_vec();
+            let signature_algorithm = content(certificate.signature_algorithm().to_der().unwrap());
+            let key_algorithm = content(tbs.subject_public_key_info().algorithm.to_der().unwrap());
+
+            let selected: Vec<_> = SIGNATURE_ALGORITHMS
+                .iter()
+                .filter(|algorithm| {
+                    algorithm.signature_alg_id().as_ref() == signature_algorithm
+                        && algorithm.public_key_alg_id().as_ref() == key_algorithm
+                })
+                .collect();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].signature_alg_id(), own.signature_alg_id());
+            assert!(
+                selected[0]
+                    .verify_signature(key, &message, signature)
+                    .is_ok()
+            );
+
+            // Not over another certificate, and not as a signature of another parameter set.
+            let mut other = message.clone();
+            *other.last_mut().unwrap() ^= 1;
+            assert!(own.verify_signature(key, &other, signature).is_err());
+            for wrong in ML_DSA_SIGNATURES
+                .iter()
+                .filter(|wrong| wrong.set != own.set)
+            {
+                assert!(wrong.verify_signature(key, &message, signature).is_err());
+            }
         }
     }
 

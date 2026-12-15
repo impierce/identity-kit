@@ -174,6 +174,10 @@ impl Key {
         }
     }
 
+    fn is_ml_dsa(self) -> bool {
+        matches!(self, Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87)
+    }
+
     /// The identifier of this key's signature algorithm, which for ML-DSA is the key's too.
     fn oid(self) -> &'static str {
         match self {
@@ -253,19 +257,22 @@ fn sign_with_seed<P: ml_dsa::MlDsaParams>(
 
 /// The bits of a `keyUsage` extension (RFC 5280 §4.2.1.3).
 const DIGITAL_SIGNATURE: u8 = 0;
-#[cfg(feature = "ml-dsa")]
 const NON_REPUDIATION: u8 = 1;
 const KEY_ENCIPHERMENT: u8 = 2;
-#[cfg(feature = "ml-dsa")]
 const DATA_ENCIPHERMENT: u8 = 3;
-#[cfg(feature = "ml-dsa")]
 const KEY_AGREEMENT: u8 = 4;
 const KEY_CERT_SIGN: u8 = 5;
 const CRL_SIGN: u8 = 6;
-#[cfg(feature = "ml-dsa")]
 const ENCIPHER_ONLY: u8 = 7;
-#[cfg(feature = "ml-dsa")]
 const DECIPHER_ONLY: u8 = 8;
+/// The usages an ML-DSA key cannot have (RFC 9881 §5).
+const NOT_FOR_ML_DSA: [u8; 5] = [
+    KEY_ENCIPHERMENT,
+    DATA_ENCIPHERMENT,
+    KEY_AGREEMENT,
+    ENCIPHER_ONLY,
+    DECIPHER_ONLY,
+];
 
 /// A name with the common name `common_name` alone.
 fn name(common_name: &str) -> Vec<u8> {
@@ -309,7 +316,7 @@ impl Issuer {
             name: self.name.clone(),
             spki: self.key.spki(),
             ca: true,
-            key_usage: Some(vec![KEY_CERT_SIGN, CRL_SIGN]),
+            key_usage: vec![(true, named_bits(&[KEY_CERT_SIGN, CRL_SIGN]))],
             dns_name: None,
         }
     }
@@ -321,7 +328,9 @@ struct Subject {
     name: Vec<u8>,
     spki: Vec<u8>,
     ca: bool,
-    key_usage: Option<Vec<u8>>,
+    /// The `keyUsage` extensions, of which a certificate has at most one: whether each is
+    /// critical, and its value.
+    key_usage: Vec<(bool, Vec<u8>)>,
     dns_name: Option<&'static str>,
 }
 
@@ -332,13 +341,24 @@ impl Subject {
             name: name("example.com"),
             spki: key.spki(),
             ca: false,
-            key_usage: Some(vec![DIGITAL_SIGNATURE]),
+            key_usage: vec![(true, named_bits(&[DIGITAL_SIGNATURE]))],
             dns_name: Some("example.com"),
         }
     }
 
-    fn with_key_usage(mut self, bits: Option<&[u8]>) -> Self {
-        self.key_usage = bits.map(<[u8]>::to_vec);
+    /// With a critical `keyUsage` extension asserting `bits`, or with none.
+    fn with_key_usage(self, bits: Option<&[u8]>) -> Self {
+        let extension = bits.map(|bits| (true, named_bits(bits)));
+        self.with_key_usage_extensions(extension)
+    }
+
+    /// With the `keyUsage` extensions `extensions`: whether each is critical, and its value
+    /// as it is written, DER or not.
+    fn with_key_usage_extensions(
+        mut self,
+        extensions: impl IntoIterator<Item = (bool, Vec<u8>)>,
+    ) -> Self {
+        self.key_usage = extensions.into_iter().collect();
         self
     }
 
@@ -366,8 +386,8 @@ impl Subject {
                 &sequence(&[&[0x01, 0x01, 0xff]]),
             ));
         }
-        if let Some(bits) = &self.key_usage {
-            extensions.push(extension("2.5.29.15", true, &named_bits(bits)));
+        for (critical, value) in &self.key_usage {
+            extensions.push(extension("2.5.29.15", *critical, value));
         }
         if let Some(dns_name) = self.dns_name {
             let names = sequence(&[&tlv(0x82, dns_name.as_bytes())]);
@@ -471,6 +491,356 @@ fn issued_chains_validate() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// The `keyUsage` extension, whatever the key
+// ---------------------------------------------------------------------------------------------
+
+/// The keys certificates are issued for below, and whether their `keyUsage` is critical: the
+/// keys of other algorithms, and with the `ml-dsa` feature the ML-DSA ones, which the same
+/// extension says more about (RFC 9881 §5).
+fn certified_keys() -> Vec<(Key, bool)> {
+    #[cfg_attr(
+        not(feature = "ml-dsa"),
+        expect(unused_mut, reason = "the ML-DSA keys are added with their feature")
+    )]
+    let mut keys = vec![(Key::P256, true), (Key::Ed25519, false)];
+    #[cfg(feature = "ml-dsa")]
+    keys.extend([
+        (Key::MlDsa44, true),
+        (Key::MlDsa44, false),
+        (Key::MlDsa65, false),
+        (Key::MlDsa87, true),
+    ]);
+    keys
+}
+
+/// Every set of the nine bits of a `keyUsage`.
+fn key_usages() -> impl Iterator<Item = Vec<u8>> {
+    (0u16..1 << 9).map(|set| (0u8..9).filter(|bit| set & (1 << bit) != 0).collect())
+}
+
+/// Whether `bits` hold a usage an ML-DSA key cannot have, when `key` is one that is read as
+/// an ML-DSA key.
+fn unfit_for(key: Key, bits: &[u8]) -> bool {
+    cfg!(feature = "ml-dsa")
+        && key.is_ml_dsa()
+        && bits.iter().any(|bit| NOT_FOR_ML_DSA.contains(bit))
+}
+
+/// Each of the 512 key usages on a leaf, critical or not: the key signs a token when the
+/// usage has `digitalSignature` or `nonRepudiation` and not `keyCertSign` (RFC 5280
+/// §4.2.1.3), and for an ML-DSA key none of the usages RFC 9881 §5 forbids. Nothing else in
+/// the extension decides, and whether it is critical does not.
+#[test]
+fn every_key_usage_of_a_leaf_is_judged_by_its_bits() {
+    let authority = root(Key::Ed25519);
+    let resolver = X509Resolver::new([authority.root()]).unwrap();
+    for (key, critical) in certified_keys() {
+        for bits in key_usages() {
+            let leaf = Subject::leaf(key)
+                .with_key_usage_extensions([(critical, named_bits(&bits))])
+                .issued_by(&authority);
+            let signs = (bits.contains(&DIGITAL_SIGNATURE) || bits.contains(&NON_REPUDIATION))
+                && !bits.contains(&KEY_CERT_SIGN)
+                && !unfit_for(key, &bits);
+            match resolver.validate(&[leaf], DEFAULT_TIME) {
+                Ok(_) => assert!(signs, "{key:?}, critical {critical}: {bits:?} signs"),
+                Err(X509Error::KeyUsage) => {
+                    assert!(!signs, "{key:?}, critical {critical}: {bits:?} is refused");
+                }
+                Err(other) => panic!("{key:?}, critical {critical}: {bits:?}: {other}"),
+            }
+        }
+    }
+}
+
+/// Each of the 512 key usages on a CA certificate, critical or not, as an intermediate and as
+/// a trust anchor: it issues certificates when the usage has `keyCertSign` (RFC 5280
+/// §4.2.1.3), and for an ML-DSA key none of the usages RFC 9881 §5 forbids.
+#[test]
+fn every_key_usage_of_a_ca_is_judged_by_its_bits() {
+    let authority = root(Key::Ed25519);
+    let resolver = X509Resolver::new([authority.root()]).unwrap();
+    for (key, critical) in certified_keys() {
+        let ca = intermediate(key);
+        let leaf = Subject::leaf(Key::Ed25519).issued_by(&ca);
+        for bits in key_usages() {
+            let subject = ca
+                .ca()
+                .with_key_usage_extensions([(critical, named_bits(&bits))]);
+            let (is_ca, unfit) = (bits.contains(&KEY_CERT_SIGN), unfit_for(key, &bits));
+            let context = format!("{key:?}, critical {critical}: {bits:?}");
+
+            // Every path costs the verification of the leaf under the CA's key, so of the
+            // ML-DSA keys one stands for the three here: `key_usage_of_an_ml_dsa_ca` has each.
+            if !matches!(key, Key::MlDsa65 | Key::MlDsa87) {
+                let chain = [leaf.clone(), subject.issued_by(&authority)];
+                match resolver.validate(&chain, DEFAULT_TIME) {
+                    Ok(_) => assert!(is_ca && !unfit, "{context} issues"),
+                    Err(error @ X509Error::PathValidation(_)) => {
+                        assert!(!is_ca || unfit, "{context} is refused");
+                        assert!(error.to_string().contains("EndEntityUsedAsCa"), "{error}");
+                    }
+                    Err(other) => panic!("{context}: {other}"),
+                }
+            }
+
+            // A trust anchor is not verified, so its signature is whatever.
+            let tbs = subject.tbs(&ca.name, &algorithm(ED25519));
+            let anchor = certificate(&tbs, &algorithm(ED25519), &[0; 64]);
+            match X509Resolver::new([anchor]) {
+                Ok(_) => assert!(is_ca && !unfit, "{context} is an anchor"),
+                Err(X509Error::TrustAnchorNotCa { index: 0 }) => assert!(!is_ca, "{context}"),
+                Err(X509Error::TrustAnchorKeyUsage { index: 0 }) => {
+                    assert!(is_ca && unfit, "{context}");
+                }
+                Err(other) => panic!("{context}: {other}"),
+            }
+        }
+    }
+}
+
+/// What a resolver trusting the root says of a leaf, of an intermediate CA and of a trust
+/// anchor with the `keyUsage` extensions `leaf` and `ca`, for a certificate with `key`.
+struct WithKeyUsage {
+    leaf: Result<Jwk, X509Error>,
+    intermediate: Result<Jwk, X509Error>,
+    anchor: Result<X509Resolver, X509Error>,
+}
+
+fn with_key_usage(key: Key, leaf: &[(bool, Vec<u8>)], ca: &[(bool, Vec<u8>)]) -> WithKeyUsage {
+    let (authority, issuer) = (root(Key::Ed25519), intermediate(key));
+    let resolver = X509Resolver::new([authority.root()]).unwrap();
+    let subject = issuer.ca().with_key_usage_extensions(ca.to_vec());
+    let certified = Subject::leaf(key)
+        .with_key_usage_extensions(leaf.to_vec())
+        .issued_by(&authority);
+    // Read alone, a certificate is refused as it is in a chain.
+    for certificate in [&certified, &subject.issued_by(&authority)] {
+        assert_eq!(
+            X509Certificate::from_der(certificate).is_err(),
+            matches!(
+                resolver.validate(std::slice::from_ref(certificate), DEFAULT_TIME),
+                Err(X509Error::InvalidCertificate { index: 0, .. })
+            )
+        );
+    }
+    let chain = [
+        Subject::leaf(Key::Ed25519).issued_by(&issuer),
+        subject.issued_by(&authority),
+    ];
+    let tbs = subject.tbs(&issuer.name, &algorithm(ED25519));
+    WithKeyUsage {
+        leaf: resolver.validate(&[certified], DEFAULT_TIME),
+        intermediate: resolver.validate(&chain, DEFAULT_TIME),
+        anchor: X509Resolver::new([certificate(&tbs, &algorithm(ED25519), &[0; 64])]),
+    }
+}
+
+/// Encodings of a `keyUsage`: the value on a leaf, the value on a CA certificate, and whether
+/// they read.
+const KEY_USAGE_ENCODINGS: [(&str, &[u8], &[u8], bool); 15] = [
+    (
+        "DER",
+        &[0x03, 0x02, 0x07, 0x80],
+        &[0x03, 0x02, 0x02, 0x04],
+        true,
+    ),
+    (
+        "trailing zero bits",
+        &[0x03, 0x02, 0x00, 0x80],
+        &[0x03, 0x02, 0x00, 0x04],
+        true,
+    ),
+    (
+        "a trailing zero octet",
+        &[0x03, 0x03, 0x00, 0x80, 0x00],
+        &[0x03, 0x03, 0x00, 0x04, 0x00],
+        true,
+    ),
+    (
+        "a trailing zero octet, shortened to nine bits",
+        &[0x03, 0x03, 0x07, 0x80, 0x00],
+        &[0x03, 0x03, 0x07, 0x04, 0x00],
+        true,
+    ),
+    (
+        "keyCertSign among the unused bits, cRLSign on a CA",
+        &[0x03, 0x02, 0x07, 0x84],
+        &[0x03, 0x02, 0x02, 0x06],
+        false,
+    ),
+    (
+        "keyEncipherment among the unused bits, encipherOnly on a CA",
+        &[0x03, 0x02, 0x06, 0xa0],
+        &[0x03, 0x02, 0x02, 0x05],
+        false,
+    ),
+    (
+        "the last unused bit",
+        &[0x03, 0x02, 0x07, 0x81],
+        &[0x03, 0x02, 0x01, 0x05],
+        false,
+    ),
+    (
+        "a tenth bit among the unused bits",
+        &[0x03, 0x03, 0x07, 0x80, 0x40],
+        &[0x03, 0x03, 0x07, 0x04, 0x40],
+        false,
+    ),
+    (
+        "a tenth bit",
+        &[0x03, 0x03, 0x06, 0x80, 0x40],
+        &[0x03, 0x03, 0x06, 0x04, 0x40],
+        false,
+    ),
+    (
+        "a sixteenth bit",
+        &[0x03, 0x03, 0x00, 0x80, 0x01],
+        &[0x03, 0x03, 0x00, 0x04, 0x01],
+        false,
+    ),
+    (
+        "three octets",
+        &[0x03, 0x04, 0x00, 0x80, 0x00, 0x00],
+        &[0x03, 0x04, 0x00, 0x04, 0x00, 0x00],
+        false,
+    ),
+    (
+        "eight unused bits",
+        &[0x03, 0x02, 0x08, 0x80],
+        &[0x03, 0x02, 0x08, 0x04],
+        false,
+    ),
+    (
+        "unused bits of no octet",
+        &[0x03, 0x01, 0x07],
+        &[0x03, 0x01, 0x02],
+        false,
+    ),
+    ("no content", &[0x03, 0x00], &[0x03, 0x00], false),
+    (
+        "an OCTET STRING",
+        &[0x04, 0x01, 0x80],
+        &[0x04, 0x01, 0x04],
+        false,
+    ),
+];
+
+/// A `keyUsage` is a BIT STRING in DER (RFC 5280 §4.1, X.690 §11.2), and is read as one: a
+/// bit set among the unused bits is a usage one decoder sees and another does not, and a bit
+/// after `decipherOnly` is a usage RFC 5280 does not define. Neither reads, in a leaf, an
+/// intermediate or a trust anchor, critical or not, whatever the key. Trailing zero bits,
+/// which DER removes from a named bit list, say nothing, and such an encoding reads as the
+/// DER one does.
+#[test]
+fn key_usage_is_read_as_der() {
+    for (key, critical) in certified_keys() {
+        for (what, leaf, ca, reads) in KEY_USAGE_ENCODINGS {
+            let context = format!("{key:?}, critical {critical}: {what}");
+            let result = with_key_usage(
+                key,
+                &[(critical, leaf.to_vec())],
+                &[(critical, ca.to_vec())],
+            );
+            if reads {
+                assert!(result.leaf.is_ok(), "{context}: {:?}", result.leaf);
+                assert!(
+                    result.intermediate.is_ok(),
+                    "{context}: {:?}",
+                    result.intermediate
+                );
+                assert!(result.anchor.is_ok(), "{context}: {:?}", result.anchor);
+            } else {
+                assert!(
+                    matches!(
+                        result.leaf,
+                        Err(X509Error::InvalidCertificate { index: 0, .. })
+                    ),
+                    "{context}: {:?}",
+                    result.leaf
+                );
+                assert!(
+                    matches!(
+                        result.intermediate,
+                        Err(X509Error::InvalidCertificate { index: 1, .. })
+                    ),
+                    "{context}: {:?}",
+                    result.intermediate
+                );
+                assert!(
+                    matches!(
+                        result.anchor,
+                        Err(X509Error::InvalidCertificate { index: 0, .. })
+                    ),
+                    "{context}: {:?}",
+                    result.anchor
+                );
+            }
+        }
+        // An encoding with trailing zero bits asserts what its bits assert: `keyCertSign` on a
+        // leaf, and none on a CA.
+        let leaf = (critical, vec![0x03, 0x03, 0x00, 0x84, 0x00]);
+        let ca = (critical, vec![0x03, 0x03, 0x00, 0x80, 0x00]);
+        let result = with_key_usage(key, &[leaf], &[ca]);
+        assert!(matches!(result.leaf, Err(X509Error::KeyUsage)), "{key:?}");
+        assert_path_error(result.intermediate, "EndEntityUsedAsCa");
+        assert!(
+            matches!(result.anchor, Err(X509Error::TrustAnchorNotCa { index: 0 })),
+            "{key:?}"
+        );
+    }
+}
+
+/// A certificate has one `keyUsage` extension at most (RFC 5280 §4.2: "A certificate MUST NOT
+/// include more than one instance of a particular extension"): with two, whichever a reader
+/// took would decide, so the certificate does not read, whether they agree or not.
+#[test]
+fn key_usage_occurs_once() {
+    let usage = |bits: &[u8]| (true, named_bits(bits));
+    for (key, _) in certified_keys() {
+        for (first, second) in [
+            (
+                &[DIGITAL_SIGNATURE][..],
+                &[DIGITAL_SIGNATURE, KEY_ENCIPHERMENT][..],
+            ),
+            (&[DIGITAL_SIGNATURE, KEY_ENCIPHERMENT], &[DIGITAL_SIGNATURE]),
+            (&[DIGITAL_SIGNATURE], &[DIGITAL_SIGNATURE]),
+        ] {
+            let leaf = [usage(first), usage(second)];
+            let ca = [
+                usage(&[first, &[KEY_CERT_SIGN]].concat()),
+                usage(&[second, &[KEY_CERT_SIGN]].concat()),
+            ];
+            let result = with_key_usage(key, &leaf, &ca);
+            assert!(
+                matches!(
+                    result.leaf,
+                    Err(X509Error::InvalidCertificate { index: 0, .. })
+                ),
+                "{key:?}: {:?}",
+                result.leaf
+            );
+            assert!(
+                matches!(
+                    result.intermediate,
+                    Err(X509Error::InvalidCertificate { index: 1, .. })
+                ),
+                "{key:?}: {:?}",
+                result.intermediate
+            );
+            assert!(
+                matches!(
+                    result.anchor,
+                    Err(X509Error::InvalidCertificate { index: 0, .. })
+                ),
+                "{key:?}: {:?}",
+                result.anchor
+            );
+        }
+    }
+}
+
 fn rfc9881_limbo() -> Vec<Testcase> {
     let limbo: Limbo = serde_json::from_str(include_str!("../x509-limbo/rfc9881.json")).unwrap();
     assert_eq!(limbo.testcases.len(), 6);
@@ -481,15 +851,15 @@ fn rfc9881_limbo() -> Vec<Testcase> {
 const RFC9881_CERTIFICATES: [(Key, &str); 3] = [
     (
         Key::MlDsa44,
-        include_str!("../rfc9881/ml_dsa_44_certificate.pem"),
+        include_str!("../vectors/rfc9881/ml_dsa_44_certificate.pem"),
     ),
     (
         Key::MlDsa65,
-        include_str!("../rfc9881/ml_dsa_65_certificate.pem"),
+        include_str!("../vectors/rfc9881/ml_dsa_65_certificate.pem"),
     ),
     (
         Key::MlDsa87,
-        include_str!("../rfc9881/ml_dsa_87_certificate.pem"),
+        include_str!("../vectors/rfc9881/ml_dsa_87_certificate.pem"),
     ),
 ];
 
@@ -822,6 +1192,141 @@ mod enabled {
         }
     }
 
+    /// The signature of a certificate is a BIT STRING of whole octets that holds the
+    /// signature of its parameter set and nothing else (RFC 9881 §3: "the resulting signature
+    /// value is then ASN.1 encoded as a BIT STRING").
+    #[test]
+    fn ml_dsa_signatures_are_bit_strings_of_their_length() {
+        for key in ML_DSA_KEYS {
+            let root = root(key);
+            let resolver = X509Resolver::new([root.root()]).unwrap();
+            let algorithm = algorithm(key.oid());
+            let tbs = Subject::leaf(Key::P256).tbs(&root.name, &algorithm);
+            let signature = key.sign(&tbs);
+            // A certificate whose `signatureValue` is the element `value`.
+            let with = |value: &[u8]| {
+                let certificate = sequence(&[&tbs, &algorithm, value]);
+                resolver.validate(&[certificate], DEFAULT_TIME)
+            };
+            assert!(with(&bit_string(&signature)).is_ok());
+
+            // Unused bits in the last octet, or another type than BIT STRING.
+            for unused in 1..=7 {
+                let value = tlv(0x03, &[&[unused], &signature[..]].concat());
+                assert!(with(&value).is_err(), "{key:?}: {unused} unused bits");
+            }
+            assert!(with(&tlv(0x04, &signature)).is_err(), "{key:?}");
+
+            // The signature with an octet before or after it, twice, of 32 kilobytes, and
+            // of its length without being one.
+            for forged in [
+                [&signature[..], &[0]].concat(),
+                [&[0], &signature[..]].concat(),
+                [&signature[..], &signature[..]].concat(),
+                vec![0; 1 << 15],
+                vec![0x00; signature.len()],
+                vec![0xff; signature.len()],
+            ] {
+                assert_path_error(with(&bit_string(&forged)), "InvalidSignatureForPublicKey");
+            }
+            // A megabyte is more than `rustls-webpki` reads a certificate of.
+            assert!(
+                matches!(
+                    with(&bit_string(&vec![0; 1 << 20])),
+                    Err(X509Error::InvalidCertificate { index: 0, .. })
+                ),
+                "{key:?}"
+            );
+            // One bit flipped, all along the signature.
+            for position in (0..signature.len()).step_by(97) {
+                let mut forged = signature.clone();
+                forged[position] ^= 0x10;
+                assert_path_error(with(&bit_string(&forged)), "InvalidSignatureForPublicKey");
+            }
+            // The signature of another parameter set over the same certificate.
+            for other in ML_DSA_KEYS.into_iter().filter(|&other| other != key) {
+                assert_path_error(
+                    with(&bit_string(&other.sign(&tbs))),
+                    "InvalidSignatureForPublicKey",
+                );
+            }
+        }
+    }
+
+    /// RFC 9881 §4: a key is the two elements of a `SubjectPublicKeyInfo`, the identifier
+    /// without parameters and the key as a BIT STRING of whole octets, and nothing else, as
+    /// the key of a leaf and as the key of a CA.
+    #[test]
+    fn ml_dsa_keys_are_read_strictly() {
+        let classic = root(Key::P256);
+        for key in ML_DSA_KEYS {
+            let spki = key.spki();
+            let public = bits(elements(&spki)[1]);
+            let identifier = algorithm(key.oid());
+            let parameters = |parameters: &[u8]| sequence(&[&oid(key.oid()), parameters]);
+            let longer = [public, &vec![0; 1 << 14][..]].concat();
+            let cases: [(&str, Vec<u8>); 10] = [
+                (
+                    "an empty SEQUENCE as parameters",
+                    sequence(&[&parameters(&[0x30, 0x00]), &bit_string(public)]),
+                ),
+                (
+                    "an empty OCTET STRING as parameters",
+                    sequence(&[&parameters(&[0x04, 0x00]), &bit_string(public)]),
+                ),
+                (
+                    "the OID again as parameters",
+                    sequence(&[&parameters(&oid(key.oid())), &bit_string(public)]),
+                ),
+                (
+                    "unused bits",
+                    sequence(&[&identifier, &tlv(0x03, &[&[1], public].concat())]),
+                ),
+                (
+                    "16 kilobytes after the key",
+                    sequence(&[&identifier, &bit_string(&longer)]),
+                ),
+                (
+                    "a BIT STRING without content",
+                    sequence(&[&identifier, &tlv(0x03, &[])]),
+                ),
+                (
+                    "an element after the key",
+                    sequence(&[&identifier, &bit_string(public), &[0x05, 0x00]]),
+                ),
+                (
+                    "the key as an OCTET STRING",
+                    sequence(&[&identifier, &tlv(0x04, public)]),
+                ),
+                (
+                    "the key as an OCTET STRING in the BIT STRING",
+                    sequence(&[&identifier, &bit_string(&tlv(0x04, public))]),
+                ),
+                ("no key", sequence(&[&identifier])),
+            ];
+            for (what, spki) in cases {
+                let leaf = Subject::leaf(key)
+                    .with_spki(spki.clone())
+                    .issued_by(&classic);
+                let result = validate(&classic.root(), &[leaf]);
+                assert!(result.is_err(), "{key:?} leaf with {what}");
+
+                // A CA with such a key verifies nothing its true key signed, as an anchor
+                // or as an intermediate.
+                let root = root(key);
+                let leaf = Subject::leaf(Key::P256).issued_by(&root);
+                let anchor = root.ca().with_spki(spki.clone()).issued_by(&root);
+                let result = X509Resolver::new([anchor]).and_then(|resolver| {
+                    resolver.validate(std::slice::from_ref(&leaf), DEFAULT_TIME)
+                });
+                assert!(result.is_err(), "{key:?} anchor with {what}");
+                let ca = root.ca().with_spki(spki).issued_by(&classic);
+                let result = validate(&classic.root(), &[leaf, ca]);
+                assert!(result.is_err(), "{key:?} intermediate with {what}");
+            }
+        }
+    }
+
     fn sign_with_context<P: ml_dsa::MlDsaParams>(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
         let key = ml_dsa::SigningKey::<P>::from_seed(seed.into());
         let signature = key.expanded_key().sign_deterministic(message, b"x5c");
@@ -899,6 +1404,46 @@ mod enabled {
                 "UnsupportedSignatureAlgorithmContext",
             );
         }
+
+        // A HashML-DSA signature under the identifier of ML-DSA: the certificate says it is
+        // signed with pure ML-DSA, and is signed with HashML-DSA with SHA-512 by the same
+        // key. The two sign different messages (FIPS 204 §5.4), so one is not the other.
+        for key in ML_DSA_KEYS {
+            let authority = root(key);
+            let pure = algorithm(key.oid());
+            let tbs = Subject::leaf(Key::P256).tbs(&authority.name, &pure);
+            let seed: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap());
+            let prehashed = match key {
+                Key::MlDsa44 => sign_prehashed::<ml_dsa::MlDsa44>(&seed, &tbs),
+                Key::MlDsa65 => sign_prehashed::<ml_dsa::MlDsa65>(&seed, &tbs),
+                _ => sign_prehashed::<ml_dsa::MlDsa87>(&seed, &tbs),
+            };
+            assert_eq!(prehashed.len(), key.sign(&tbs).len());
+            assert_path_error(
+                validate(&authority.root(), &[certificate(&tbs, &pure, &prehashed)]),
+                "InvalidSignatureForPublicKey",
+            );
+        }
+    }
+
+    /// HashML-DSA with SHA-512 and the empty context string over `message` (FIPS 204
+    /// Algorithm 4): the internal signature over `1 || 0 || OID || SHA-512(message)`, where
+    /// pure ML-DSA signs `0 || 0 || message`.
+    fn sign_prehashed<P: ml_dsa::MlDsaParams>(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
+        use sha2::Digest as _;
+
+        let key = ml_dsa::SigningKey::<P>::from_seed(seed.into());
+        let key = key.expanded_key();
+        let (sha512, digest) = (oid("2.16.840.1.101.3.4.2.3"), sha2::Sha512::digest(message));
+        let formatted: [&[u8]; 3] = [&[1, 0], &sha512, &digest];
+        let randomness = [0; 32];
+        let signature = key.sign_internal(&formatted, (&randomness).into());
+        // It is the signature of that message, which the key verifies as such.
+        assert!(
+            key.verifying_key()
+                .verify_internal(&formatted.concat(), &signature)
+        );
+        signature.encode().to_vec()
     }
 
     /// RFC 9881 §5: with a `keyUsage`, an ML-DSA key has "at least one of" `digitalSignature`,
@@ -1002,13 +1547,13 @@ mod enabled {
                     validate(&root.root(), &chain(Some(usage))),
                     "EndEntityUsedAsCa",
                 );
+                // As a trust anchor it is a CA certificate, refused for its key usage.
+                let error = trusting(Some(usage)).unwrap_err();
                 assert!(
-                    matches!(
-                        trusting(Some(usage)),
-                        Err(X509Error::TrustAnchorNotCa { index: 0 })
-                    ),
-                    "{key:?}: {usage:?}"
+                    matches!(error, X509Error::TrustAnchorKeyUsage { index: 0 }),
+                    "{key:?}: {usage:?}: {error}"
                 );
+                assert!(error.to_string().contains("RFC 9881"), "{error}");
             }
         }
         // The rule is one of ML-DSA keys.
