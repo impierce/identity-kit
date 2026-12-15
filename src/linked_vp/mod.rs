@@ -105,9 +105,7 @@ use url::Url;
 
 use crate::cause::cause;
 use crate::did::{Did, DidDocument, DidUrl, ResolutionError, Service, ServiceEndpoint, Uri};
-use crate::jose::{
-    AcceptedAlgorithms, DefaultVerifier, JwsAlgorithm, JwsError, JwsHeader, JwsVerifier, Signer,
-};
+use crate::jose::{AcceptedAlgorithms, DefaultVerifier, JwsError, JwsHeader, JwsVerifier, Signer};
 use crate::methods::web::{HttpClient, HttpError, fetchable};
 use crate::resolver::Resolver;
 use crate::vc::presentation::Presentation;
@@ -652,8 +650,12 @@ pub struct LinkedVpValidationOptions {
     /// Whether to stop at the first failing credential.
     pub fail_fast: FailFast,
     /// The algorithms the presentation JWT may be signed in; every algorithm by default. The
-    /// credentials are held to the list of [`credentials`](Self::credentials), as in
-    /// [`PresentationValidationOptions::accepted_algorithms`].
+    /// list governs the signature of the presentation alone: the credentials are held to the
+    /// list of [`credentials`](Self::credentials), as in
+    /// [`PresentationValidationOptions::accepted_algorithms`], and a list set here and not
+    /// there leaves them unrestricted.
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials)
+    /// sets one list on both.
     pub accepted_algorithms: AcceptedAlgorithms,
 }
 
@@ -692,14 +694,34 @@ impl LinkedVpValidationOptions {
         self
     }
 
-    /// These options accepting a presentation JWT signed in one of `algorithms` only, and
-    /// none when `algorithms` is empty ([`AcceptedAlgorithms::only`]).
+    /// These options accepting a presentation JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the signature of the
+    /// presentation alone; the credentials have the list of
+    /// [`credentials`](Self::credentials).
     #[must_use]
-    pub fn with_accepted_algorithms(
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
+
+    /// These options with one list of accepted `algorithms` for the presentation JWT and for
+    /// every credential it carries: it sets
+    /// [`accepted_algorithms`](Self::accepted_algorithms) and the list of
+    /// [`credentials`](Self::credentials), each replaced, not added to.
+    ///
+    /// Call it after [`with_credentials`](Self::with_credentials), which replaces the options
+    /// this has set a list on. The token a status check fetches is not covered; its list is
+    /// the check's own.
+    #[must_use]
+    pub fn with_accepted_algorithms_for_presentation_and_credentials(
         mut self,
-        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+        algorithms: impl Into<AcceptedAlgorithms>,
     ) -> Self {
-        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+        let algorithms = algorithms.into();
+        self.credentials.accepted_algorithms = algorithms.clone();
+        self.accepted_algorithms = algorithms;
         self
     }
 
@@ -923,6 +945,11 @@ impl<R: KeyResolver, V: JwsVerifier> LinkedVpValidator<R, V> {
     /// `did` before any key is resolved, so a presentation naming another DID never makes the
     /// resolver fetch that DID's document: a DID URL must be of `did`, a key by value must be
     /// the `did:jwk` of `did`, and a key set of an HTTPS issuer never belongs to a DID.
+    ///
+    /// These checks read the payload and come before the accepted algorithms of
+    /// [`LinkedVpValidationOptions::accepted_algorithms`]: a presentation of another DID in a
+    /// refused algorithm is reported as of another DID. In either case no key is resolved and
+    /// no signature verified.
     ///
     /// # Errors
     ///

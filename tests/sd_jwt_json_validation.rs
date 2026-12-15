@@ -21,7 +21,8 @@ use std::sync::Arc;
 use identity_kit::claim_path;
 use identity_kit::did::{Did, DidDocument};
 use identity_kit::jose::{
-    DefaultVerifier, JsonJws, JwsAlgorithm, JwsError, JwsHeader, KeyType, Signer, VerificationError,
+    AcceptedAlgorithms, DefaultVerifier, JsonJws, JwsAlgorithm, JwsError, JwsHeader, KeyType,
+    Signer, VerificationError,
 };
 use identity_kit::keys::{InMemoryKeyStore, KeySigner, KeySpec, KeyStore};
 use identity_kit::resolver::{DocumentKeyResolver, KeyReference};
@@ -134,7 +135,7 @@ fn options() -> SdJwtValidationOptions {
     SdJwtValidationOptions::new().with_time(TimeOptions::at(now()))
 }
 
-fn accepting(algorithms: impl IntoIterator<Item = JwsAlgorithm>) -> SdJwtValidationOptions {
+fn accepting(algorithms: impl Into<AcceptedAlgorithms>) -> SdJwtValidationOptions {
     options().with_accepted_algorithms(algorithms)
 }
 

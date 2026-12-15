@@ -296,7 +296,9 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
     /// `options.accepted_algorithms` to the presentation JWT, which the holder signs;
     /// `options.credentials.accepted_algorithms` to every credential, of either media type,
     /// which its issuer signs; and the list of `options.key_binding` to the key binding JWT of
-    /// a credential secured with SD-JWT.
+    /// a credential secured with SD-JWT. None of them stands in for another;
+    /// [`PresentationValidationOptions::with_accepted_algorithms_for_presentation_and_credentials`]
+    /// sets one list on all three.
     ///
     /// # Errors
     ///
@@ -349,6 +351,11 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
         #[cfg(feature = "sd-jwt")]
         if enveloped.is_sd_jwt() {
             let sd_jwt = enveloped.to_sd_jwt()?;
+            // On the header alone, before the disclosures are processed; a header that does
+            // not decode is reported by the parsing that follows.
+            if let Ok(jws) = sd_jwt.jwt().decode() {
+                check_algorithm(jws.alg(), &options.credentials.accepted_algorithms)?;
+            }
             let credential =
                 SdJwtCredentialV2::from_sd_jwt_with(sd_jwt, &options.credentials.additional_typ)
                     .map_err(crate::sd_jwt_vc::SdJwtValidationError::from)?;

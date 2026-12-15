@@ -74,7 +74,7 @@ _Avoid_: `kid` when the other forms are meant
 The extension point that turns a key reference into a verified public key, under a required verification relationship (`KeyResolver`).
 
 **Accepted algorithms**:
-The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party, checked before the signer's key is resolved.
+The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party: the issuer of a credential, the holder of a presentation or of a key binding JWT, the Status Issuer. For a signature in another algorithm no key is resolved and nothing is verified. The list governs the `alg` of the JWS, not the algorithms the certificates of an `x5c` chain are signed in.
 _Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)
 
 **JWS JSON Serialization**:

@@ -30,6 +30,11 @@ pub enum ValidationError {
     /// The token is signed in an algorithm the options do not accept
     /// ([`AcceptedAlgorithms`](crate::jose::AcceptedAlgorithms)). Its key was not resolved and
     /// its signature not verified.
+    ///
+    /// The algorithm is always one this crate knows. A token whose `alg` is any other name
+    /// (`HS256`, `none`, a name in another case) fails earlier, with or without a list: it
+    /// does not decode ([`JwsError::UnsupportedAlgorithm`]), so it is no
+    /// [`Jwt`](crate::vc::Jwt) to hand to a validator.
     #[error("algorithm `{0}` is not accepted")]
     DisallowedAlgorithm(JwsAlgorithm),
     /// The JWS header names no key this crate can look for: no `kid`, a `kid` that is not a
@@ -214,8 +219,10 @@ pub enum StatusError {
         /// The underlying error.
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
-    /// The status list token is signed in an algorithm the check does not accept. Its key was
-    /// not resolved and its signature not verified.
+    /// The status list token is signed in an algorithm the check does not accept. Its list
+    /// was not decoded, its key not resolved and its signature not verified. The algorithm is
+    /// one this crate knows; a token whose `alg` it does not know is
+    /// [`InvalidList`](Self::InvalidList), as any token that does not decode.
     #[error("status list {uri} is signed with `{algorithm}`, which is not accepted")]
     DisallowedAlgorithm {
         /// The status list URI the credential references.

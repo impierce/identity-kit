@@ -17,8 +17,9 @@
 //!
 //! 1. The token is a compact JWS signed in an accepted algorithm
 //!    ([`CredentialValidationOptions::accepted_algorithms`]: every algorithm unless the options
-//!    list some), which is decided on the header alone, before any key is looked up
-//!    ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
+//!    list some), which is decided once the header is decoded: for a token in another
+//!    algorithm the `typ` and the payload are not read, no key is looked up and nothing is
+//!    verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
 //!    ([`KeyReference::candidates`], with the issuer as `iss`, the first of them the resolver
 //!    handles): a `kid` that is a DID URL of the form `did:…#fragment`, a `#fragment` relative
 //!    to a DID issuer, an `x5c` certificate chain, a `kid` into the key set of an HTTPS issuer,
@@ -519,9 +520,15 @@ pub struct CredentialValidationOptions {
     /// Header `typ` values accepted besides the profile's own (`JWT` for VCDM 1.1, `vc+jwt`
     /// for VCDM 2.0); none by default. A token without `typ` is always accepted.
     pub additional_typ: BTreeSet<String>,
-    /// The algorithms the credential JWT may be signed in; every algorithm by default. A
-    /// credential signed in another one fails with [`ValidationError::DisallowedAlgorithm`]
-    /// before its key is resolved.
+    /// The algorithms the credential JWT may be signed in, by its issuer; every algorithm by
+    /// default. A credential signed in another one fails with
+    /// [`ValidationError::DisallowedAlgorithm`]: its payload is not read, its key not resolved
+    /// and its signature not verified.
+    ///
+    /// The list governs the signature of the credential and no other. The token a status
+    /// check fetches is signed by its own party and held to the list of that check (for a
+    /// Token Status List, `StatusListCheck::with_accepted_algorithms`); a presentation and a
+    /// key binding JWT have the lists of their own options.
     pub accepted_algorithms: AcceptedAlgorithms,
 }
 
@@ -552,14 +559,14 @@ impl CredentialValidationOptions {
         self
     }
 
-    /// These options accepting a credential signed in one of `algorithms` only, and none when
-    /// `algorithms` is empty ([`AcceptedAlgorithms::only`]).
+    /// These options accepting a credential JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the signature of the
+    /// credential alone; see [`accepted_algorithms`](Self::accepted_algorithms).
     #[must_use]
-    pub fn with_accepted_algorithms(
-        mut self,
-        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
-    ) -> Self {
-        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
         self
     }
 }
@@ -585,18 +592,26 @@ pub struct PresentationValidationOptions {
     /// without `typ` is always accepted. The credentials' own are
     /// [`CredentialValidationOptions::additional_typ`].
     pub additional_typ: BTreeSet<String>,
-    /// The algorithms the presentation JWT may be signed in; every algorithm by default. A
-    /// presentation signed in another one fails with
-    /// [`ValidationError::DisallowedAlgorithm`] before the holder's key is resolved.
+    /// The algorithms the presentation JWT may be signed in, by its holder; every algorithm by
+    /// default. A presentation signed in another one fails with
+    /// [`ValidationError::DisallowedAlgorithm`]: its payload is not read, the holder's key not
+    /// resolved and the signature not verified.
     ///
-    /// The list is for the holder's signature alone. The credentials inside are signed by
-    /// their issuers, with keys and algorithms of their own, and are held to
+    /// The list governs the signature of the presentation alone. The credentials inside are
+    /// signed by their issuers and held to
     /// [`CredentialValidationOptions::accepted_algorithms`] of
     /// [`credentials`](Self::credentials); the key binding JWT of an enveloped credential
-    /// secured with SD-JWT is held to the list of [`key_binding`](Self::key_binding). A
-    /// verifier announces them apart as well: OpenID4VP has one
-    /// list per credential format, and for SD-JWT one for the issuer-signed JWT and one for
-    /// the key binding JWT.
+    /// secured with SD-JWT is signed by the holder's key of that credential and held to the
+    /// list of the `key_binding` options (`KeyBindingOptions::accepted_algorithms`, with the
+    /// `sd-jwt` feature); a status list token is held to the list of its status check. A list
+    /// set here and nowhere else leaves all of them unrestricted.
+    ///
+    /// A verifier that announces one list for all of them hands it to
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials):
+    /// the `alg_values` of the `jwt_vc_json` format of OpenID4VP (Appendix B.1.3.1) is one
+    /// list, which the `alg` of the presented credential or presentation must match. The lists
+    /// are apart here because the parties are, and because OpenID4VP announces them apart for
+    /// SD-JWT, as `sd-jwt_alg_values` and `kb-jwt_alg_values`.
     pub accepted_algorithms: AcceptedAlgorithms,
     /// The key binding every enveloped credential secured with SD-JWT must prove, if any
     /// is required; none by default, since the presentation JWT already proves holder
@@ -669,16 +684,45 @@ impl PresentationValidationOptions {
         self
     }
 
-    /// These options accepting a presentation JWT signed in one of `algorithms` only, and
-    /// none when `algorithms` is empty ([`AcceptedAlgorithms::only`]). The credentials it
-    /// carries are not held to this list; see
-    /// [`accepted_algorithms`](Self::accepted_algorithms).
+    /// These options accepting a presentation JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it.
+    ///
+    /// It governs the signature of the presentation alone: the credentials it carries and
+    /// their key binding JWTs are not held to it. See
+    /// [`accepted_algorithms`](Self::accepted_algorithms) for the options that govern those,
+    /// and
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials)
+    /// for one list for all of them.
     #[must_use]
-    pub fn with_accepted_algorithms(
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
+
+    /// These options with one list of accepted `algorithms` for the presentation JWT, for
+    /// every credential it carries and, with the `sd-jwt` feature, for the key binding JWT of
+    /// a credential secured with SD-JWT: it sets
+    /// [`accepted_algorithms`](Self::accepted_algorithms), the list of
+    /// [`credentials`](Self::credentials) and the list of the `key_binding` options, when
+    /// there are any. Each list is replaced, not added to.
+    ///
+    /// Call it after `with_credentials` and `with_key_binding`: those replace the options this
+    /// has set a list on, with whatever list theirs carry. The token a status check fetches is
+    /// not covered; its list is the check's own.
+    #[must_use]
+    pub fn with_accepted_algorithms_for_presentation_and_credentials(
         mut self,
-        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+        algorithms: impl Into<AcceptedAlgorithms>,
     ) -> Self {
-        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+        let algorithms = algorithms.into();
+        self.credentials.accepted_algorithms = algorithms.clone();
+        #[cfg(feature = "sd-jwt")]
+        if let Some(key_binding) = &mut self.key_binding {
+            key_binding.accepted_algorithms = algorithms.clone();
+        }
+        self.accepted_algorithms = algorithms;
         self
     }
 
@@ -704,7 +748,8 @@ impl PresentationValidationOptions {
 }
 
 /// Refuses a signature in `alg` unless `accepted` lists it, or lists nothing in particular.
-/// The validators call it on the decoded header, before a key is resolved for the signature.
+/// The validators call it once the header is decoded, before they read the payload or resolve
+/// a key for the signature.
 pub(crate) fn check_algorithm(
     alg: JwsAlgorithm,
     accepted: &AcceptedAlgorithms,

@@ -183,17 +183,48 @@ impl TryFrom<JwsAlgorithm> for jsonwebtoken::Algorithm {
 /// The JWS algorithms a validator accepts a signature in: every algorithm, or the listed ones
 /// only.
 ///
-/// A validator checks the `alg` of a signature against its list first, before it resolves the
-/// signer's key or verifies anything, so a signature in an algorithm outside the list costs no
-/// lookup and cannot pass by the strength of its key alone. A verifier that announces the
-/// algorithms it supports (the `alg_values` of OpenID4VP, say) hands
-/// the same list to the validator.
+/// A validator holds the `alg` of a JWS to its list as soon as it has decoded the header: for a
+/// signature in an algorithm outside the list no key is resolved and nothing is verified. A
+/// verifier that announces the algorithms it supports (the `alg_values` of OpenID4VP, say)
+/// hands the same list to the validator.
+///
+/// The list governs the `alg` of the JWS and nothing else. The certificates of an `x5c` chain
+/// are signed in algorithms of their own, which are the business of the
+/// `X509Resolver` that validates the chain: an ES256 token
+/// under a list of ES256 alone is accepted whatever algorithm its issuer's certificate was
+/// signed in.
+///
+/// The lists hold [`JwsAlgorithm`]s, the `alg` names this crate knows. A token whose `alg` is
+/// any other name is refused when it is decoded
+/// ([`JwsError::UnsupportedAlgorithm`](super::JwsError::UnsupportedAlgorithm)), before any list
+/// is asked. Among the names a verifier may announce, the fully-specified `Ed25519` and `Ed448`
+/// of RFC 9864 have no counterpart here: this crate signs and verifies Ed25519 under the name
+/// `EdDSA` (RFC 8037) only.
+///
+/// # Empty lists
 ///
 /// The default accepts every algorithm. A list accepts its members only, and an empty list
 /// accepts nothing: a list computed from a configuration or from an intersection that came out
-/// empty refuses every signature, it does not fall back to accepting all of them.
-/// (`JwtValidationOptions::algorithms` of `resolver` predates this type and reads an empty set
-/// as every algorithm.)
+/// empty refuses every signature, it does not fall back to accepting all of them. The older
+/// `JwtValidationOptions::algorithms` of `resolver` is the other way around: it is a plain set,
+/// and an empty set there accepts every algorithm. Do not hand one to the other unchanged.
+///
+/// A list of every algorithm ([`JwsAlgorithm::ALL`]) accepts what [`any`](Self::any) accepts
+/// today and is not equal to it: it stays the same list when this crate learns another
+/// algorithm.
+///
+/// # Conversions
+///
+/// An array, a slice or a `Vec` of algorithms converts into the list of them, which is what
+/// the `with_accepted_algorithms` builders of the validation options take. An `Option` does
+/// not, so that an unset configuration value cannot be read as the empty list:
+///
+/// ```compile_fail
+/// use identity_kit::jose::{AcceptedAlgorithms, JwsAlgorithm};
+///
+/// let configured: Option<JwsAlgorithm> = None;
+/// let accepted = AcceptedAlgorithms::from(configured);
+/// ```
 ///
 /// # Examples
 ///
@@ -207,9 +238,14 @@ impl TryFrom<JwsAlgorithm> for jsonwebtoken::Algorithm {
 /// let listed = AcceptedAlgorithms::only([JwsAlgorithm::ES256, JwsAlgorithm::MlDsa65]);
 /// assert!(listed.accepts(JwsAlgorithm::MlDsa65));
 /// assert!(!listed.accepts(JwsAlgorithm::EdDSA));
+/// assert_eq!(listed, [JwsAlgorithm::MlDsa65, JwsAlgorithm::ES256].into());
 ///
 /// let none = AcceptedAlgorithms::only([]);
 /// assert!(JwsAlgorithm::ALL.iter().all(|alg| !none.accepts(*alg)));
+///
+/// let all = AcceptedAlgorithms::from(JwsAlgorithm::ALL);
+/// assert!(JwsAlgorithm::ALL.iter().all(|alg| all.accepts(*alg)));
+/// assert_ne!(all, any);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AcceptedAlgorithms(Option<BTreeSet<JwsAlgorithm>>);
@@ -244,6 +280,34 @@ impl AcceptedAlgorithms {
 impl FromIterator<JwsAlgorithm> for AcceptedAlgorithms {
     /// As [`AcceptedAlgorithms::only`].
     fn from_iter<I: IntoIterator<Item = JwsAlgorithm>>(algorithms: I) -> Self {
+        Self::only(algorithms)
+    }
+}
+
+impl<const N: usize> From<[JwsAlgorithm; N]> for AcceptedAlgorithms {
+    /// As [`AcceptedAlgorithms::only`]: no algorithm for an empty array.
+    fn from(algorithms: [JwsAlgorithm; N]) -> Self {
+        Self::only(algorithms)
+    }
+}
+
+impl<const N: usize> From<&[JwsAlgorithm; N]> for AcceptedAlgorithms {
+    /// As [`AcceptedAlgorithms::only`]: no algorithm for an empty array.
+    fn from(algorithms: &[JwsAlgorithm; N]) -> Self {
+        Self::only(algorithms.iter().copied())
+    }
+}
+
+impl From<&[JwsAlgorithm]> for AcceptedAlgorithms {
+    /// As [`AcceptedAlgorithms::only`]: no algorithm for an empty slice.
+    fn from(algorithms: &[JwsAlgorithm]) -> Self {
+        Self::only(algorithms.iter().copied())
+    }
+}
+
+impl From<Vec<JwsAlgorithm>> for AcceptedAlgorithms {
+    /// As [`AcceptedAlgorithms::only`]: no algorithm for an empty `Vec`.
+    fn from(algorithms: Vec<JwsAlgorithm>) -> Self {
         Self::only(algorithms)
     }
 }
