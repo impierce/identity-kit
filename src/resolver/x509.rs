@@ -7,7 +7,9 @@ use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
+#[cfg(feature = "ml-dsa")]
+use rustls_pki_types::{AlgorithmIdentifier, InvalidSignature};
+use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
 use sha2::{Digest as _, Sha256};
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter};
 use x509_cert::Certificate;
@@ -19,6 +21,10 @@ use x509_cert::ext::pkix::{
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 
 use super::{KeyReference, KeyResolutionError, KeyResolver, KeyRole};
+#[cfg(feature = "ml-dsa")]
+use crate::jose::KeyType;
+#[cfg(feature = "ml-dsa")]
+use crate::jose::ml_dsa::{self, ParameterSet};
 use crate::jose::{Jwk, base64url};
 
 /// `id-ecPublicKey` (RFC 5480 §2.1.1).
@@ -36,6 +42,13 @@ const ED25519: &str = "1.3.101.112";
 const RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
 /// The shortest RSA modulus accepted, as for signatures (RFC 7518 §3.3).
 const MIN_RSA_BITS: usize = 2048;
+/// `id-ml-dsa-44`, `id-ml-dsa-65` and `id-ml-dsa-87` (RFC 9881 §2): an ML-DSA public key, and
+/// an ML-DSA signature.
+const ML_DSA: [&str; 3] = [
+    "2.16.840.1.101.3.4.3.17",
+    "2.16.840.1.101.3.4.3.18",
+    "2.16.840.1.101.3.4.3.19",
+];
 
 /// Resolves a [`KeyReference::X509Chain`], the `x5c` header of a token (RFC 7515 §4.1.6), to
 /// the public key of its first certificate once the chain validates against a trust anchor;
@@ -63,16 +76,27 @@ const MIN_RSA_BITS: usize = 2048;
 ///    matter, and one that is itself a trust anchor adds nothing. Path building and these
 ///    checks are [`rustls-webpki`](https://docs.rs/rustls-webpki)'s.
 /// 4. Every CA certificate of the path that has a `keyUsage` extension asserts
-///    `keyCertSign` (RFC 5280 §6.1.4), the trust anchor included.
+///    `keyCertSign` (RFC 5280 §6.1.4), the trust anchor included, and with an ML-DSA key
+///    none of the usages RFC 9881 §5 forbids for one.
 /// 5. The trust anchor the path ends at is within its own validity period.
 /// 6. A leaf that has a `keyUsage` extension asserts `digitalSignature` or `nonRepudiation`
 ///    (`contentCommitment`, which qualified seal certificates carry alone), and not
-///    `keyCertSign` (RFC 5280 §4.2.1.3).
+///    `keyCertSign` (RFC 5280 §4.2.1.3). With an ML-DSA key it asserts none of
+///    `keyEncipherment`, `dataEncipherment`, `keyAgreement`, `encipherOnly` and
+///    `decipherOnly` either (RFC 9881 §5).
 /// 7. The leaf's key is one a JWS can be verified with: P-256, P-384, secp256k1 (feature
-///    `secp256k1`), Ed25519 or RSA of at least 2048 bits.
+///    `secp256k1`), Ed25519, RSA of at least 2048 bits, or ML-DSA-44, ML-DSA-65 or ML-DSA-87
+///    (feature `ml-dsa`), which resolves to an `AKP` key whose `alg` is its parameter set.
 ///
 /// Certificates are signed with ECDSA on P-256 or P-384, Ed25519, or RSA from 2048 bits, with
 /// SHA-256, SHA-384 or SHA-512. SHA-1, P-521 and Brainpool curves are refused.
+///
+/// With the `ml-dsa` feature, certificates are also signed with ML-DSA-44, ML-DSA-65 or
+/// ML-DSA-87 as RFC 9881 has it: pure ML-DSA with the empty context string, by a key of the
+/// same parameter set, both named by the algorithm identifier without parameters. A path may
+/// mix these with the algorithms above, in either direction. HashML-DSA, which RFC 9881 §8.3
+/// keeps out of certificates, is refused, as a key and as a signature. Without the feature,
+/// a chain with an ML-DSA key or signature in its path is refused.
 ///
 /// # What is not checked
 ///
@@ -253,7 +277,7 @@ impl X509Resolver {
             EndEntityCert::try_from(&leaf_der).map_err(|e| X509Error::invalid_certificate(0, e))?;
         end_entity
             .verify_for_usage(
-                webpki::ALL_VERIFICATION_ALGS,
+                &signature_algorithms(),
                 &anchors,
                 &intermediates,
                 time,
@@ -357,6 +381,87 @@ fn outside_validity(now: i64, not_before: i64, not_after: i64) -> Option<webpki:
     }
 }
 
+/// The algorithms a certificate of a path may be signed with: those of `rustls-webpki`, and
+/// with the `ml-dsa` feature those of RFC 9881.
+fn signature_algorithms() -> Vec<&'static dyn SignatureVerificationAlgorithm> {
+    let algorithms = webpki::ALL_VERIFICATION_ALGS.iter().copied();
+    #[cfg(feature = "ml-dsa")]
+    let algorithms = algorithms.chain(
+        ML_DSA_SIGNATURES
+            .iter()
+            .map(|algorithm| algorithm as &dyn SignatureVerificationAlgorithm),
+    );
+    algorithms.collect()
+}
+
+/// ML-DSA as the signature algorithm of a certificate (RFC 9881 §3), which `rustls-webpki`
+/// verifies a path with next to its own algorithms. The signature is pure ML-DSA over the
+/// DER-encoded `TBSCertificate`, its context string "left to its default value: the empty
+/// string", so a certificate verifies as an ML-DSA JWS does.
+///
+/// The signature and the key carry the same algorithm identifier, "a SEQUENCE of one
+/// component, the OID id-ml-dsa-*": "The contents of the parameters component for each
+/// algorithm MUST be absent" (RFC 9881 §2). `rustls-webpki` compares both octet for octet with
+/// what an algorithm declares, so an identifier with parameters, a NULL included, is not
+/// ML-DSA to it, and a signature of one parameter set does not verify under a key of another
+/// or of another kind. HashML-DSA has identifiers of its own, which no algorithm here
+/// declares (RFC 9881 §8.3).
+#[cfg(feature = "ml-dsa")]
+#[derive(Debug)]
+struct MlDsaSignature {
+    set: ParameterSet,
+    /// The content of the `AlgorithmIdentifier`: the DER-encoded OID, and nothing after it.
+    algorithm: &'static [u8],
+}
+
+#[cfg(feature = "ml-dsa")]
+static ML_DSA_SIGNATURES: [MlDsaSignature; 3] = [
+    MlDsaSignature {
+        set: ParameterSet::MlDsa44,
+        algorithm: &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+        ],
+    },
+    MlDsaSignature {
+        set: ParameterSet::MlDsa65,
+        algorithm: &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ],
+    },
+    MlDsaSignature {
+        set: ParameterSet::MlDsa87,
+        algorithm: &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+        ],
+    },
+];
+
+#[cfg(feature = "ml-dsa")]
+impl SignatureVerificationAlgorithm for MlDsaSignature {
+    /// `public_key` is the content of the `subjectPublicKey` BIT STRING, the encoded key
+    /// itself (RFC 9881 §4); one of another length than the parameter set's verifies nothing.
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        if ml_dsa::verify_encoded(self.set, public_key, message, signature) {
+            Ok(())
+        } else {
+            Err(InvalidSignature)
+        }
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        AlgorithmIdentifier::from_slice(self.algorithm)
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        AlgorithmIdentifier::from_slice(self.algorithm)
+    }
+}
+
 /// Accepts any extended key usage, and a certificate without one: the specifications that
 /// use `x5c` here define none.
 struct AnyExtendedKeyUsage;
@@ -416,6 +521,14 @@ pub struct X509Certificate {
     authority_key_identifier: Option<Vec<u8>>,
     key_usage: Option<Usage>,
     public_key: Vec<u8>,
+    /// Whether the `keyUsage`, if there is one, is one the key may have: on an ML-DSA key,
+    /// none of `keyEncipherment`, `dataEncipherment`, `keyAgreement`, `encipherOnly` and
+    /// `decipherOnly` (RFC 9881 §5).
+    ///
+    /// The other rule of that section, at least one of `digitalSignature`, `nonRepudiation`,
+    /// `keyCertSign` and `cRLSign`, is no check of its own: [`may_issue`](Self::may_issue)
+    /// and [`may_sign_tokens`](Self::may_sign_tokens) each ask for the bit their use needs.
+    key_usage_fits_key: bool,
 }
 
 impl X509Certificate {
@@ -449,7 +562,27 @@ impl X509Certificate {
             .get_extension::<AuthorityKeyIdentifier>()?
             .and_then(|(_, identifier)| identifier.key_identifier)
             .map(|identifier| identifier.as_bytes().to_vec());
-        let key_usage = tbs.get_extension::<KeyUsage>()?.map(|(_, usage)| Usage {
+        let key_usage = tbs.get_extension::<KeyUsage>()?.map(|(_, usage)| usage);
+        // "ML-DSA subject public keys cannot be used to establish keys or encrypt data, so the
+        // keyUsage extension MUST NOT have any of the following bits set" (RFC 9881 §5). Without
+        // the `ml-dsa` feature no key is used as an ML-DSA key, and the rule is not applied.
+        let ml_dsa_key = cfg!(feature = "ml-dsa")
+            && ML_DSA.contains(
+                &tbs.subject_public_key_info()
+                    .algorithm
+                    .oid
+                    .to_string()
+                    .as_str(),
+            );
+        let key_usage_fits_key = !ml_dsa_key
+            || key_usage.as_ref().is_none_or(|usage| {
+                !(usage.key_encipherment()
+                    || usage.data_encipherment()
+                    || usage.key_agreement()
+                    || usage.encipher_only()
+                    || usage.decipher_only())
+            });
+        let key_usage = key_usage.map(|usage| Usage {
             digital_signature: usage.digital_signature(),
             non_repudiation: usage.non_repudiation(),
             key_cert_sign: usage.key_cert_sign(),
@@ -474,6 +607,7 @@ impl X509Certificate {
             authority_key_identifier,
             key_usage,
             public_key: tbs.subject_public_key_info().to_der()?,
+            key_usage_fits_key,
         })
     }
 
@@ -544,8 +678,9 @@ impl X509Certificate {
     ///
     /// # Errors
     ///
-    /// [`X509Error::UnsupportedKey`] for a key no JWS algorithm of this crate uses, and
-    /// [`X509Error::InvalidKey`] for one that does not decode.
+    /// [`X509Error::UnsupportedKey`] for a key no JWS algorithm of this crate uses, an ML-DSA
+    /// key without the `ml-dsa` feature included, and [`X509Error::InvalidKey`] for one that
+    /// does not decode.
     pub fn public_key(&self) -> Result<Jwk, X509Error> {
         jwk_from_spki(&self.public_key)
     }
@@ -663,17 +798,17 @@ impl X509Certificate {
     }
 
     /// Whether this certificate may issue others: a CA whose `keyUsage`, if it has one,
-    /// asserts `keyCertSign` (RFC 5280 §4.2.1.3, §6.1.4).
+    /// asserts `keyCertSign` (RFC 5280 §4.2.1.3, §6.1.4) and is one its key may have.
     fn may_issue(&self) -> bool {
-        self.ca && self.key_usage.is_none_or(|usage| usage.key_cert_sign)
+        self.ca && self.key_usage.is_none_or(|usage| usage.key_cert_sign) && self.key_usage_fits_key
     }
 
     /// Whether this certificate's `keyUsage`, if it has one, lets its key sign a token:
-    /// `digitalSignature` or `nonRepudiation`, and not `keyCertSign`.
+    /// `digitalSignature` or `nonRepudiation`, and not `keyCertSign`, and one its key may have.
     fn may_sign_tokens(&self) -> bool {
         self.key_usage.is_none_or(|usage| {
             (usage.digital_signature || usage.non_repudiation) && !usage.key_cert_sign
-        })
+        }) && self.key_usage_fits_key
     }
 }
 
@@ -727,6 +862,12 @@ fn jwk_from_spki(der: &[u8]) -> Result<Jwk, X509Error> {
                 )));
             }
             Ok(jwk)
+        }
+        // The parameter set is the one the OID names, its parameters absent and the key of
+        // that set's length (RFC 9881 §2, §4).
+        #[cfg(feature = "ml-dsa")]
+        ml_dsa if ML_DSA.contains(&ml_dsa) => {
+            Jwk::from_spki_der(KeyType::Akp, der).map_err(|e| invalid(&e))
         }
         _ => Err(X509Error::UnsupportedKey(format!("algorithm {algorithm}"))),
     }
@@ -789,17 +930,20 @@ pub enum X509Error {
     /// wrong signature, an expired certificate, a CA constraint. The source says which.
     #[error("the certificate chain does not validate: {0}")]
     PathValidation(#[source] Box<dyn Error + Send + Sync>),
-    /// A trust anchor is not a CA certificate, or its `keyUsage` lacks `keyCertSign`.
+    /// A trust anchor is not a CA certificate, or its `keyUsage` lacks `keyCertSign` or
+    /// asserts a usage RFC 9881 §5 forbids for its ML-DSA key.
     #[error("trust anchor {index} is not a CA certificate")]
     TrustAnchorNotCa {
         /// The index of the anchor among those given.
         index: usize,
     },
     /// The first certificate has a `keyUsage` extension that does not allow signing a token:
-    /// it has neither `digitalSignature` nor `nonRepudiation`, or asserts `keyCertSign`.
+    /// it has neither `digitalSignature` nor `nonRepudiation`, or asserts `keyCertSign`, or
+    /// asserts a usage RFC 9881 §5 forbids for its ML-DSA key.
     #[error("the signing certificate's key usage does not allow signing a token")]
     KeyUsage,
-    /// The first certificate's key is of a kind no JWS algorithm of this crate uses.
+    /// The first certificate's key is of a kind no JWS algorithm of this crate uses, or an
+    /// ML-DSA key without the `ml-dsa` feature.
     #[error("unsupported certificate key: {0}")]
     UnsupportedKey(String),
     /// The first certificate's key does not decode.
@@ -905,6 +1049,7 @@ mod tests {
             authority_key_identifier: None,
             key_usage: usage,
             public_key: Vec::new(),
+            key_usage_fits_key: true,
         }
     }
 
@@ -1032,6 +1177,51 @@ mod tests {
         // Without `cA`, `keyCertSign` is not enough.
         assert!(!leaf(usage(false, false, true)).may_issue());
         assert!(!leaf(None).may_issue());
+    }
+
+    /// A `keyUsage` the key may not have (RFC 9881 §5) lets it sign neither tokens nor
+    /// certificates, whatever else it asserts, and no `keyUsage` at all is not one.
+    #[test]
+    fn key_usage_must_fit_the_key() {
+        let signs = Some(Usage {
+            digital_signature: true,
+            non_repudiation: false,
+            key_cert_sign: false,
+        });
+        let issues = Some(Usage {
+            digital_signature: false,
+            non_repudiation: false,
+            key_cert_sign: true,
+        });
+        let with = |key_usage_fits_key, ca, usage| X509Certificate {
+            ca,
+            key_usage_fits_key,
+            ..certificate(&[], &[], usage)
+        };
+        assert!(with(true, false, signs).may_sign_tokens());
+        assert!(with(true, true, issues).may_issue());
+        assert!(!with(false, false, signs).may_sign_tokens());
+        assert!(!with(false, true, issues).may_issue());
+    }
+
+    /// The algorithm identifiers of RFC 9881 §2, as `rustls-webpki` compares them: the DER
+    /// encoding of the OID this module reads a key by, and nothing else.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_signatures_are_named_by_the_oid_alone() {
+        use x509_cert::der::asn1::ObjectIdentifier;
+
+        let sets = [
+            ParameterSet::MlDsa44,
+            ParameterSet::MlDsa65,
+            ParameterSet::MlDsa87,
+        ];
+        for ((signature, oid), set) in ML_DSA_SIGNATURES.iter().zip(ML_DSA).zip(sets) {
+            let oid = ObjectIdentifier::new(oid).unwrap().to_der().unwrap();
+            assert_eq!(signature.set, set);
+            assert_eq!(signature.public_key_alg_id().as_ref(), oid);
+            assert_eq!(signature.signature_alg_id().as_ref(), oid);
+        }
     }
 
     #[test]

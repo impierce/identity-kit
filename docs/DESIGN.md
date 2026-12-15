@@ -77,7 +77,7 @@ All additive. CI runs `cargo hack --each-feature` and the no-default-features bu
 | `local-network` | off  | Development and tests only: `ReqwestClient::builder` opt-ins for loopback and private addresses (implies `reqwest`) |
 | `secp256k1`          | on      | `k256`                                                        |
 | `rsa`                | off     | `rsa`                                                         |
-| `ml-dsa`             | on      | `ml-dsa`, `shake`, `spki`; ML-DSA-44/65/87 and `AKP` keys (RFC 9964) and their `SubjectPublicKeyInfo` (RFC 9881), signing in the software stores |
+| `ml-dsa`             | on      | `ml-dsa`, `shake`, `spki`; ML-DSA-44/65/87 and `AKP` keys (RFC 9964) and their `SubjectPublicKeyInfo` (RFC 9881), signing in the software stores; with `x509`, ML-DSA certificates in an `x5c` chain |
 | `in-memory`          | off     | test and development key store                                |
 | `software`           | on      | `zeroize`; JWK-file key store                                 |
 | `pkcs11`             | off     | `cryptoki`; `tokio` (`rt`) for the blocking pool; PKCS#11 key store |
@@ -374,7 +374,12 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   `X509Certificate::chain_matches_authority_key_identifiers`: a chain matches when the
   Authority Key Identifier of any of its certificates equals one of the query's base64url
   values. It reads the chain without validating it; the DCQL query itself stays with the
-  protocol library.
+  protocol library. With `ml-dsa`, a certificate may carry an ML-DSA key and be signed with
+  ML-DSA as RFC 9881 has it (ADR 0013): `rustls-webpki` verifies those signatures with
+  algorithms the resolver hands it, which use the `ml-dsa` crate, so no second backend comes
+  in. The leaf's key resolves to an `AKP` JWK, a path may mix ML-DSA with the other
+  algorithms, and an ML-DSA key whose `keyUsage` encrypts or establishes keys is refused
+  (RFC 9881 §5).
 - Plain JWTs: `JwtValidator` validates a JWT that is not a credential (an OAuth 2.0 access
   token, RFC 9068) per RFC 7519 §7.2 and RFC 8725: an `alg` allow-list, the expected `typ`
   (case-insensitive, `application/` optional), the signature under the key the

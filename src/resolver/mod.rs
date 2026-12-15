@@ -67,6 +67,9 @@
 //! §6.1.1.1 with `X509Certificate::chain_matches_authority_key_identifiers`, which reads the
 //! chain without validating it.
 //!
+//! With the `ml-dsa` feature too, a certificate of the chain may carry an ML-DSA key and be
+//! signed with ML-DSA (RFC 9881); the key of an ML-DSA leaf is an `AKP` key.
+//!
 //! # Plain JWTs
 //!
 //! [`JwtValidator`] validates a JWT that is neither a credential nor a presentation, an OAuth
