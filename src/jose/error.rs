@@ -118,7 +118,7 @@ pub enum VerificationError {
     InvalidSignature,
 }
 
-/// Why a compact JWS could not be decoded or produced.
+/// Why a JWS could not be decoded or produced, in the compact or the JSON serialization.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum JwsError {
@@ -175,6 +175,28 @@ pub enum JwsError {
     /// The signer failed.
     #[error("signing failed: {0}")]
     Signer(#[source] SignError),
+    /// The input is not a JWS in the JWS JSON Serialization (RFC 7515 §7.2) as
+    /// [`JsonJws`](super::JsonJws) reads it. The source is the JSON error, when there is one.
+    #[error("invalid JWS JSON Serialization: {reason}{}", cause(.source.as_ref()))]
+    InvalidJsonSerialization {
+        /// What is wrong with it.
+        reason: String,
+        /// The JSON error.
+        source: Option<serde_json::Error>,
+    },
+    /// The JWS has more signatures than are accepted.
+    #[error("JWS has {count} signatures, more than the {max} accepted")]
+    TooManySignatures {
+        /// The number of signatures.
+        count: usize,
+        /// The most accepted: [`JsonJws::MAX_SIGNATURES`](super::JsonJws::MAX_SIGNATURES), or one
+        /// for the flattened syntax.
+        max: usize,
+    },
+    /// A Header Parameter is in both the protected and the unprotected header of a signature,
+    /// whose names must be disjoint (RFC 7515 §7.2.1).
+    #[error("header parameter `{0}` is in both the protected and the unprotected header")]
+    DuplicateHeaderParameter(String),
 }
 
 /// An error from a [`Signer`](super::Signer).

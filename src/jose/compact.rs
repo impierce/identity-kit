@@ -288,6 +288,12 @@ fn header_error(reason: &str, source: serde_json::Error) -> JwsError {
 /// Parses the header JSON, naming an unsupported `alg` and rejecting `crit` and `b64: false`.
 fn parse_header(json: &[u8]) -> Result<JwsHeader, JwsError> {
     let value: Value = serde_json::from_slice(json).map_err(|e| header_error("not JSON", e))?;
+    header_from_value(value)
+}
+
+/// The JOSE Header `value` holds, with the checks every serialization applies to it: an `alg`
+/// this crate knows, no `b64: false`, no `crit`.
+pub(super) fn header_from_value(value: Value) -> Result<JwsHeader, JwsError> {
     let Some(object) = value.as_object() else {
         return Err(JwsError::InvalidHeader {
             reason: "not a JSON object".to_owned(),
