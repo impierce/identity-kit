@@ -2153,6 +2153,46 @@ async fn headers_with_one_kid_name_one_key() {
     }
 }
 
+/// One signature is accepted and refused as its compact SD-JWT is. What fails for the
+/// signature is reported per signature, with the error of the compact SD-JWT as its source.
+#[tokio::test]
+async fn one_signature_fails_as_its_compact_sd_jwt_does_and_is_reported_per_signature() {
+    let keys = keys().await;
+    let (validator, _) = validator(&keys);
+    let payload = json!({"iss": ISSUER, "vct": VCT, "iat": issued_at().unix_seconds()});
+    let mut header = JwsHeader::new(ES256).with_typ("example+sd-jwt");
+    header.kid = keys.es256.kid().map(str::to_owned);
+    let wrong_typ = SdJwtBuilder::new(payload.as_object().unwrap().clone())
+        .sign_json(&[(&header, &keys.es256 as &dyn Signer)])
+        .await
+        .unwrap();
+    let single = builder().sign_json(&[&keys.es256]).await.unwrap();
+
+    for sd_jwt in [tampered(&single, 0), wrong_typ] {
+        let flattened = sd_jwt.into_flattened().unwrap();
+        let compact = validator
+            .validate(&flattened.to_compact(0).unwrap(), &options())
+            .await
+            .unwrap_err();
+        let error = validator
+            .validate_json(&flattened, &options())
+            .await
+            .unwrap_err();
+        let SdJwtValidationError::Signatures { results, source } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(!matches!(compact, SdJwtValidationError::Signatures { .. }));
+        assert!(matches!(
+            &results[..],
+            [SignatureResult {
+                outcome: SignatureOutcome::Failed(_),
+                ..
+            }]
+        ));
+        assert_eq!(source.as_ref().unwrap().to_string(), compact.to_string());
+    }
+}
+
 /// What no signature covers reaches an error message quoted, escaped and cut: an unprotected
 /// `kid`, and the header of an entry anyone can add.
 #[tokio::test]

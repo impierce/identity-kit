@@ -735,6 +735,14 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// [`validate`](Self::validate): what is wrong with the claims, the disclosures, the
     /// validity period, the key binding or the status is the same error for either
     /// serialization.
+    ///
+    /// An SD-JWT with one signature, in the flattened syntax or the general one, is accepted
+    /// and refused as its compact form ([`SdJwtJson::to_compact`]) is, but what fails for the
+    /// signature is reported per signature: a wrong `typ`, a key that is not found or not the
+    /// issuer's, a signature that does not verify are [`SdJwtValidationError::Signatures`],
+    /// with one [failed](SignatureOutcome::Failed) result, where [`validate`](Self::validate)
+    /// gives that failure itself ([`SdJwtVcError::UnexpectedTyp`] or
+    /// [`ValidationError::Signature`], say). Its `source` is the error of the compact form.
     pub async fn validate_json(
         &self,
         sd_jwt: &SdJwtJson,
@@ -837,7 +845,9 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     ///
     /// # Errors
     ///
-    /// As [`validate_json`](Self::validate_json) for the signatures; otherwise as
+    /// As [`validate_json`](Self::validate_json) for the signatures, one signature included:
+    /// what fails for it is [`SdJwtValidationError::Signatures`], whose `source` is the error
+    /// [`validate_v2`](Self::validate_v2) gives its compact form. Otherwise as
     /// [`validate_v2`](Self::validate_v2).
     pub async fn validate_json_v2(
         &self,

@@ -136,7 +136,11 @@ validator.
      wrong with one signature is reported per signature (`SignatureResult`: index, `alg`, `kid`,
      verified with its key reference, ignored, failed with the error, or not examined), on
      success and in `SdJwtValidationError::Signatures` alike, whose source is the first
-     failure.
+     failure. This holds for one signature too: an SD-JWT in the flattened syntax is accepted
+     and refused as its compact form is, and a failure of its signature (its `typ`, its key,
+     the signature itself) is `Signatures` with one failed result, whose source is the error
+     the compact form is refused with. The decision is the same for either serialization; the
+     error says per signature what failed.
 8. **Nothing is concluded from an ignored signature.** It is not verified, its key is not
    resolved, and its `typ` and `kid` are not checked. No verified signature covers the header of
    another signature, so anyone who handles the token can add, replace or remove an ignored
