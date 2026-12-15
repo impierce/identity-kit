@@ -625,7 +625,7 @@ async fn presented_credentials_are_held_to_the_list_of_the_credential_options() 
 }
 
 /// As for a credential: the algorithm of a presentation is refused before its `typ` and its
-/// payload are read.
+/// claims are read.
 #[tokio::test]
 async fn refused_presentation_algorithm_is_reported_before_the_typ_and_the_payload_are_read() {
     let (resolver, asked) = recording();
@@ -668,6 +668,39 @@ async fn refused_presentation_algorithm_is_reported_before_the_typ_and_the_paylo
         matches!(error, ValidationError::DisallowedAlgorithm(ES256)),
         "{error:?}"
     );
+    assert_eq!(asked.take(), []);
+
+    // A presentation of the right `typ` without a claims set: without a list its payload is
+    // reported, under a list that refuses its algorithm the algorithm is.
+    let header = |typ: &str| format!(r#"{{"alg":"EdDSA","typ":"{typ}"}}"#);
+    let no_claims_v2 = Jwt::new(sign_raw(&header("vp+jwt"), b"not a claims set")).unwrap();
+    let no_claims_vcdm11 = Jwt::new(sign_raw(&header("JWT"), b"not a claims set")).unwrap();
+    let restricted = presentation_options().with_accepted_algorithms([ES256]);
+    let errors = [
+        validator.validate_v2(&no_claims_v2, &unrestricted).await,
+        validator
+            .validate(&no_claims_vcdm11, &unrestricted)
+            .await
+            .map(|_| unreachable!()),
+    ];
+    for error in errors {
+        let error = presentation_error(error.unwrap_err());
+        assert!(matches!(error, ValidationError::Payload(_)), "{error:?}");
+    }
+    let errors = [
+        validator.validate_v2(&no_claims_v2, &restricted).await,
+        validator
+            .validate(&no_claims_vcdm11, &restricted)
+            .await
+            .map(|_| unreachable!()),
+    ];
+    for error in errors {
+        let error = presentation_error(error.unwrap_err());
+        assert!(
+            matches!(error, ValidationError::DisallowedAlgorithm(EdDSA)),
+            "{error:?}"
+        );
+    }
     assert_eq!(asked.take(), []);
 }
 
