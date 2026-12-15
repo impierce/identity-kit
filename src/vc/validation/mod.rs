@@ -18,8 +18,8 @@
 //! 1. The token is a compact JWS signed in an accepted algorithm
 //!    ([`CredentialValidationOptions::accepted_algorithms`]: every algorithm unless the options
 //!    list some), which is decided once the header is decoded: for a token in another
-//!    algorithm the `typ` and the payload are not read, no key is looked up and nothing is
-//!    verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
+//!    algorithm the `typ` and the claims of the payload are not read, no key is looked up and
+//!    nothing is verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
 //!    ([`KeyReference::candidates`], with the issuer as `iss`, the first of them the resolver
 //!    handles): a `kid` that is a DID URL of the form `did:…#fragment`, a `#fragment` relative
 //!    to a DID issuer, an `x5c` certificate chain, a `kid` into the key set of an HTTPS issuer,
@@ -522,7 +522,7 @@ pub struct CredentialValidationOptions {
     pub additional_typ: BTreeSet<String>,
     /// The algorithms the credential JWT may be signed in, by its issuer; every algorithm by
     /// default. A credential signed in another one fails with
-    /// [`ValidationError::DisallowedAlgorithm`]: its payload is not read, its key not resolved
+    /// [`ValidationError::DisallowedAlgorithm`]: its claims are not read, its key not resolved
     /// and its signature not verified.
     ///
     /// The list governs the signature of the credential and no other. The token a status
@@ -594,7 +594,7 @@ pub struct PresentationValidationOptions {
     pub additional_typ: BTreeSet<String>,
     /// The algorithms the presentation JWT may be signed in, by its holder; every algorithm by
     /// default. A presentation signed in another one fails with
-    /// [`ValidationError::DisallowedAlgorithm`]: its payload is not read, the holder's key not
+    /// [`ValidationError::DisallowedAlgorithm`]: its claims are not read, the holder's key not
     /// resolved and the signature not verified.
     ///
     /// The list governs the signature of the presentation alone. The credentials inside are
