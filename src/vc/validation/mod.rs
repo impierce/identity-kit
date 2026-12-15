@@ -15,7 +15,10 @@
 //!
 //! For a credential ([`JwtCredentialValidator`]):
 //!
-//! 1. The token is a compact JWS whose header names its key
+//! 1. The token is a compact JWS signed in an accepted algorithm
+//!    ([`CredentialValidationOptions::accepted_algorithms`]: every algorithm unless the options
+//!    list some), which is decided on the header alone, before any key is looked up
+//!    ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
 //!    ([`KeyReference::candidates`], with the issuer as `iss`, the first of them the resolver
 //!    handles): a `kid` that is a DID URL of the form `did:…#fragment`, a `#fragment` relative
 //!    to a DID issuer, an `x5c` certificate chain, a `kid` into the key set of an HTTPS issuer,
@@ -47,7 +50,9 @@
 //!    fails under [`StatusPolicy::Strict`] and is ignored otherwise.
 //!
 //! For a presentation ([`JwtPresentationValidator`]): the same for the presentation JWT, with
-//! the key resolved for [`KeyRole::Subject`] (`authentication`) and bound to the holder, plus the expected
+//! its own list of accepted algorithms
+//! ([`PresentationValidationOptions::accepted_algorithms`], which does not govern the
+//! credentials inside), the key resolved for [`KeyRole::Subject`] (`authentication`) and bound to the holder, plus the expected
 //! audience and nonce; then every credential it carries is validated as above, and its subject
 //! is checked against the holder per the [`SubjectHolderRelationship`]. A VCDM 1.1
 //! presentation (`typ` `JWT`, [`validate`](JwtPresentationValidator::validate)) carries
@@ -69,6 +74,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::did::Did;
+use crate::jose::{AcceptedAlgorithms, JwsAlgorithm};
 pub use crate::resolver::{
     KeyReference, KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
 };
@@ -513,6 +519,10 @@ pub struct CredentialValidationOptions {
     /// Header `typ` values accepted besides the profile's own (`JWT` for VCDM 1.1, `vc+jwt`
     /// for VCDM 2.0); none by default. A token without `typ` is always accepted.
     pub additional_typ: BTreeSet<String>,
+    /// The algorithms the credential JWT may be signed in; every algorithm by default. A
+    /// credential signed in another one fails with [`ValidationError::DisallowedAlgorithm`]
+    /// before its key is resolved.
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl CredentialValidationOptions {
@@ -541,6 +551,17 @@ impl CredentialValidationOptions {
         self.additional_typ.insert(typ.into());
         self
     }
+
+    /// These options accepting a credential signed in one of `algorithms` only, and none when
+    /// `algorithms` is empty ([`AcceptedAlgorithms::only`]).
+    #[must_use]
+    pub fn with_accepted_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+    ) -> Self {
+        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+        self
+    }
 }
 
 /// Options of [`JwtPresentationValidator`].
@@ -564,6 +585,19 @@ pub struct PresentationValidationOptions {
     /// without `typ` is always accepted. The credentials' own are
     /// [`CredentialValidationOptions::additional_typ`].
     pub additional_typ: BTreeSet<String>,
+    /// The algorithms the presentation JWT may be signed in; every algorithm by default. A
+    /// presentation signed in another one fails with
+    /// [`ValidationError::DisallowedAlgorithm`] before the holder's key is resolved.
+    ///
+    /// The list is for the holder's signature alone. The credentials inside are signed by
+    /// their issuers, with keys and algorithms of their own, and are held to
+    /// [`CredentialValidationOptions::accepted_algorithms`] of
+    /// [`credentials`](Self::credentials); the key binding JWT of an enveloped credential
+    /// secured with SD-JWT is held to the list of [`key_binding`](Self::key_binding). A
+    /// verifier announces them apart as well: OpenID4VP has one
+    /// list per credential format, and for SD-JWT one for the issuer-signed JWT and one for
+    /// the key binding JWT.
+    pub accepted_algorithms: AcceptedAlgorithms,
     /// The key binding every enveloped credential secured with SD-JWT must prove, if any
     /// is required; none by default, since the presentation JWT already proves holder
     /// control. See [`JwtPresentationValidator::validate_v2`].
@@ -635,6 +669,19 @@ impl PresentationValidationOptions {
         self
     }
 
+    /// These options accepting a presentation JWT signed in one of `algorithms` only, and
+    /// none when `algorithms` is empty ([`AcceptedAlgorithms::only`]). The credentials it
+    /// carries are not held to this list; see
+    /// [`accepted_algorithms`](Self::accepted_algorithms).
+    #[must_use]
+    pub fn with_accepted_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+    ) -> Self {
+        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+        self
+    }
+
     /// These options requiring `key_binding` of every enveloped credential secured with
     /// SD-JWT.
     #[cfg(feature = "sd-jwt")]
@@ -653,6 +700,19 @@ impl PresentationValidationOptions {
     pub fn with_key_binding_policy(mut self, policy: crate::sd_jwt_vc::KeyBindingPolicy) -> Self {
         self.key_binding_policy = policy;
         self
+    }
+}
+
+/// Refuses a signature in `alg` unless `accepted` lists it, or lists nothing in particular.
+/// The validators call it on the decoded header, before a key is resolved for the signature.
+pub(crate) fn check_algorithm(
+    alg: JwsAlgorithm,
+    accepted: &AcceptedAlgorithms,
+) -> Result<(), ValidationError> {
+    if accepted.accepts(alg) {
+        Ok(())
+    } else {
+        Err(ValidationError::DisallowedAlgorithm(alg))
     }
 }
 

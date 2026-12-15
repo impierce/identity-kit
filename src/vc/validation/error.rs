@@ -7,7 +7,7 @@ use crate::vc::Timestamp;
 
 use crate::cause::cause;
 use crate::did::{OneOrMany, Uri};
-use crate::jose::{JwsError, VerificationError};
+use crate::jose::{JwsAlgorithm, JwsError, VerificationError};
 use crate::resolver::{JwsKeyError, KeyReference, KeyReferenceError, KeyResolutionError};
 use crate::vc::CredentialError;
 
@@ -27,6 +27,11 @@ pub enum ValidationError {
     /// The token is not a compact JWS this crate decodes.
     #[error("invalid JWS: {0}")]
     Jws(#[from] JwsError),
+    /// The token is signed in an algorithm the options do not accept
+    /// ([`AcceptedAlgorithms`](crate::jose::AcceptedAlgorithms)). Its key was not resolved and
+    /// its signature not verified.
+    #[error("algorithm `{0}` is not accepted")]
+    DisallowedAlgorithm(JwsAlgorithm),
     /// The JWS header names no key this crate can look for: no `kid`, a `kid` that is not a
     /// DID URL, a DID URL with a path or DID parameters, a relative `kid` without a DID issuer.
     #[error(transparent)]
@@ -208,6 +213,15 @@ pub enum StatusError {
         reason: String,
         /// The underlying error.
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    /// The status list token is signed in an algorithm the check does not accept. Its key was
+    /// not resolved and its signature not verified.
+    #[error("status list {uri} is signed with `{algorithm}`, which is not accepted")]
+    DisallowedAlgorithm {
+        /// The status list URI the credential references.
+        uri: String,
+        /// The `alg` of the status list token.
+        algorithm: JwsAlgorithm,
     },
     /// The key that signed the status list could not be resolved; the source is the
     /// resolver's error.

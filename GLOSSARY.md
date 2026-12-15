@@ -73,6 +73,10 @@ _Avoid_: `kid` when the other forms are meant
 **Key resolver**:
 The extension point that turns a key reference into a verified public key, under a required verification relationship (`KeyResolver`).
 
+**Accepted algorithms**:
+The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party, checked before the signer's key is resolved.
+_Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)
+
 ### Credentials
 
 **Verifiable credential**:

@@ -1,7 +1,9 @@
-//! `JwsAlgorithm`: the digital signature algorithms this crate speaks.
+//! `JwsAlgorithm`: the digital signature algorithms this crate speaks, and
+//! `AcceptedAlgorithms`: the ones a validator accepts.
 
 use core::fmt;
 use core::str::FromStr;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -175,5 +177,73 @@ impl TryFrom<JwsAlgorithm> for jsonwebtoken::Algorithm {
             JwsAlgorithm::PS256 => Ok(Self::PS256),
             other => Err(UnknownAlgorithm(other.as_str().to_owned())),
         }
+    }
+}
+
+/// The JWS algorithms a validator accepts a signature in: every algorithm, or the listed ones
+/// only.
+///
+/// A validator checks the `alg` of a signature against its list first, before it resolves the
+/// signer's key or verifies anything, so a signature in an algorithm outside the list costs no
+/// lookup and cannot pass by the strength of its key alone. A verifier that announces the
+/// algorithms it supports (the `alg_values` of OpenID4VP, say) hands
+/// the same list to the validator.
+///
+/// The default accepts every algorithm. A list accepts its members only, and an empty list
+/// accepts nothing: a list computed from a configuration or from an intersection that came out
+/// empty refuses every signature, it does not fall back to accepting all of them.
+/// (`JwtValidationOptions::algorithms` of `resolver` predates this type and reads an empty set
+/// as every algorithm.)
+///
+/// # Examples
+///
+/// ```
+/// use identity_kit::jose::{AcceptedAlgorithms, JwsAlgorithm};
+///
+/// let any = AcceptedAlgorithms::any();
+/// assert!(any.accepts(JwsAlgorithm::ES256) && !any.is_restricted());
+/// assert_eq!(any, AcceptedAlgorithms::default());
+///
+/// let listed = AcceptedAlgorithms::only([JwsAlgorithm::ES256, JwsAlgorithm::MlDsa65]);
+/// assert!(listed.accepts(JwsAlgorithm::MlDsa65));
+/// assert!(!listed.accepts(JwsAlgorithm::EdDSA));
+///
+/// let none = AcceptedAlgorithms::only([]);
+/// assert!(JwsAlgorithm::ALL.iter().all(|alg| !none.accepts(*alg)));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct AcceptedAlgorithms(Option<BTreeSet<JwsAlgorithm>>);
+
+impl AcceptedAlgorithms {
+    /// Every algorithm is accepted; the default.
+    pub const fn any() -> Self {
+        Self(None)
+    }
+
+    /// Only `algorithms` are accepted; none at all when it is empty.
+    pub fn only(algorithms: impl IntoIterator<Item = JwsAlgorithm>) -> Self {
+        Self(Some(algorithms.into_iter().collect()))
+    }
+
+    /// Whether a signature in `alg` is accepted.
+    pub fn accepts(&self, alg: JwsAlgorithm) -> bool {
+        self.0.as_ref().is_none_or(|listed| listed.contains(&alg))
+    }
+
+    /// Whether there is a list, even an empty one.
+    pub const fn is_restricted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The list, or `None` when every algorithm is accepted.
+    pub const fn algorithms(&self) -> Option<&BTreeSet<JwsAlgorithm>> {
+        self.0.as_ref()
+    }
+}
+
+impl FromIterator<JwsAlgorithm> for AcceptedAlgorithms {
+    /// As [`AcceptedAlgorithms::only`].
+    fn from_iter<I: IntoIterator<Item = JwsAlgorithm>>(algorithms: I) -> Self {
+        Self::only(algorithms)
     }
 }

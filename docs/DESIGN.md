@@ -173,6 +173,7 @@ impl Jwk {
 }
 pub enum JwsAlgorithm { EdDSA, ES256, ES256K, ES384, RS256, PS256, MlDsa44, MlDsa65, MlDsa87 }  // From/TryFrom jsonwebtoken::Algorithm
 impl JwsAlgorithm { pub const fn jwk_type(self) -> (&'static str, Option<&'static str>); }  // the one alg → `kty`/`crv` mapping
+pub struct AcceptedAlgorithms(..);  // any() (the default) | only(algs), empty accepts none; accepts(alg): what a validator checks before it resolves a key
 pub trait JwsVerifier: Send + Sync {
     fn verify(&self, alg: JwsAlgorithm, signing_input: &[u8], signature: &[u8], key: &Jwk) -> Result<(), VerificationError>;
 }
@@ -398,6 +399,8 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   over `JwsVerifier` + `resolver::KeyResolver` (the key the token's `KeyReference` names, under
   `assertionMethod` or `authentication`), `TimeOptions` (explicit `now`, leeway), issuer and
   holder binding to the party the `KeyReference` names, audience and nonce, accepted `typ` beyond the profile's,
+  `jose::AcceptedAlgorithms` per signing party (the credential's issuer, the presentation's holder; in
+  `sd_jwt_vc` the issuer-signed JWT and the key binding JWT), checked before a key is resolved,
   `SubjectHolderRelationship`, `FailFast`, one format-agnostic `StatusCheck` trait over
   `CredentialStatus::Vcdm` (and `CredentialStatus::StatusClaim` with `status-list`, for the
   `status` claim of SD-JWT and JWT credentials alike, Token Status List §6.1) with a `StatusPolicy`,

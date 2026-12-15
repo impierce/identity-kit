@@ -105,7 +105,9 @@ use url::Url;
 
 use crate::cause::cause;
 use crate::did::{Did, DidDocument, DidUrl, ResolutionError, Service, ServiceEndpoint, Uri};
-use crate::jose::{DefaultVerifier, JwsError, JwsHeader, JwsVerifier, Signer};
+use crate::jose::{
+    AcceptedAlgorithms, DefaultVerifier, JwsAlgorithm, JwsError, JwsHeader, JwsVerifier, Signer,
+};
 use crate::methods::web::{HttpClient, HttpError, fetchable};
 use crate::resolver::Resolver;
 use crate::vc::presentation::Presentation;
@@ -649,6 +651,10 @@ pub struct LinkedVpValidationOptions {
     pub subject_holder: SubjectHolderRelationship,
     /// Whether to stop at the first failing credential.
     pub fail_fast: FailFast,
+    /// The algorithms the presentation JWT may be signed in; every algorithm by default. The
+    /// credentials are held to the list of [`credentials`](Self::credentials), as in
+    /// [`PresentationValidationOptions::accepted_algorithms`].
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl LinkedVpValidationOptions {
@@ -686,6 +692,17 @@ impl LinkedVpValidationOptions {
         self
     }
 
+    /// These options accepting a presentation JWT signed in one of `algorithms` only, and
+    /// none when `algorithms` is empty ([`AcceptedAlgorithms::only`]).
+    #[must_use]
+    pub fn with_accepted_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = JwsAlgorithm>,
+    ) -> Self {
+        self.accepted_algorithms = AcceptedAlgorithms::only(algorithms);
+        self
+    }
+
     /// The options of the underlying [`JwtPresentationValidator`]: no audience, no nonce, and
     /// [`PRESENTATION_TYP`] and [`CREDENTIAL_TYP`] accepted.
     pub fn presentation_options(&self) -> PresentationValidationOptions {
@@ -701,6 +718,7 @@ impl LinkedVpValidationOptions {
         options
             .additional_typ
             .extend(PRESENTATION_TYP.map(str::to_owned));
+        options.accepted_algorithms = self.accepted_algorithms.clone();
         options
     }
 }
