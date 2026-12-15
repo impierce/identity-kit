@@ -217,7 +217,7 @@ fn rfc9901_8_3_general_sd_jwt_parses_and_its_first_signature_verifies() {
     for (index, signature) in [first, second].into_iter().enumerate() {
         let error = sd_jwt.to_compact(index).unwrap_err();
         assert!(
-            matches!(&error, SdJwtError::Format(reason) if reason.contains("`kid`")),
+            matches!(&error, SdJwtError::Format(reason) if reason.contains(r#""kid""#)),
             "{error:?}"
         );
         let error = signature.to_compact().unwrap_err();
@@ -229,6 +229,33 @@ fn rfc9901_8_3_general_sd_jwt_parses_and_its_first_signature_verifies() {
             "{error:?}"
         );
     }
+}
+
+/// The name of an unprotected header parameter is whatever whoever handled the token wrote:
+/// an error that names it quotes it, escaped and cut, so that it cannot pass for part of the
+/// message or of a log.
+#[test]
+fn unprotected_names_are_quoted_and_cut_in_errors() {
+    let name = format!("evil\nline {}", "B".repeat(300));
+    let shown = format!("{:?}…", &name[..64]);
+    let mut value: Value = serde_json::from_str(RFC9901_8_3).unwrap();
+    value["signatures"][1]["header"] = json!({ name.as_str(): 1 });
+    let sd_jwt = SdJwtJson::parse(&value.to_string()).unwrap();
+
+    assert_eq!(
+        sd_jwt.to_compact(1).unwrap_err().to_string(),
+        format!(
+            "invalid SD-JWT: signature 1 has {shown} in its unprotected header, which the \
+             compact serialization cannot carry"
+        )
+    );
+    assert_eq!(
+        sd_jwt.signatures()[1].to_compact().unwrap_err().to_string(),
+        format!(
+            "invalid JWS JSON Serialization: {shown} in the unprotected header, which the \
+             compact serialization cannot carry"
+        )
+    );
 }
 
 #[test]

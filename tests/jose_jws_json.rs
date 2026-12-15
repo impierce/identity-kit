@@ -120,7 +120,7 @@ fn rfc7515_a6_general_serialization_parses_and_each_signature_verifies_where_its
     // The conversion to the compact serialization would lose the `kid`, and is refused.
     assert!(matches!(
         es256.to_compact(),
-        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason.contains("`kid`")
+        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason.contains(r#""kid""#)
     ));
     assert_eq!(compact.verify(&DefaultVerifier, &rfc7515_a3_key()), Ok(()));
     // The key of one signature does not verify the other.

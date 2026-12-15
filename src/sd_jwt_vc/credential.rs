@@ -12,6 +12,7 @@ use super::{
     ClaimPath, Disclosure, HashAlgorithm, KeyBinding, PathComponent, Processed, SdJwt,
     SdJwtBuilder, SdJwtError, SdJwtJson,
 };
+use crate::cause::quoted;
 use crate::did::DidUrl;
 use crate::jose::{Jwk, JwsHeader, Signer};
 use crate::resolver::{KeyReference, KeyReferenceError};
@@ -387,7 +388,7 @@ pub enum SdJwtVcError {
     #[error("the issuer-signed JWT has no `typ`; `{TYP}` is required")]
     MissingTyp,
     /// The `typ` is neither `dc+sd-jwt` nor `vc+sd-jwt`.
-    #[error("header `typ` is {0:?}, not `{TYP}`")]
+    #[error("header `typ` is {}, not `{TYP}`", quoted(.0))]
     UnexpectedTyp(String),
     /// The `typ` is `vc+sd-jwt` and the payload has `@context` and no `vct`: a VCDM 2.0
     /// credential secured with SD-JWT (VC-JOSE-COSE), which

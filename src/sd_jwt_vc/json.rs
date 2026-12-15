@@ -10,6 +10,7 @@ use super::sd_jwt::{hash_algorithm, kept_at, parse_disclosures, process, selecte
 use super::{
     ClaimPath, Disclosure, HashAlgorithm, KB_JWT_TYP, KeyBinding, Processed, SdJwt, SdJwtError,
 };
+use crate::cause::quoted;
 use crate::jose::{JsonJws, JsonSignature, JwsHeader, Signer};
 use crate::vc::Jwt;
 
@@ -307,8 +308,9 @@ impl SdJwtJson {
             .find(|name| *name != Self::DISCLOSURES && *name != Self::KB_JWT)
         {
             return Err(SdJwtError::Format(format!(
-                "signature {index} has `{name}` in its unprotected header, which the compact \
-                 serialization cannot carry"
+                "signature {index} has {} in its unprotected header, which the compact \
+                 serialization cannot carry",
+                quoted(name)
             )));
         }
         let sd_jwt = self.member(signature)?;

@@ -14,6 +14,7 @@ use super::{
     ClaimPath, Confirmation, Disclosure, HashAlgorithm, KeyBinding, PathComponent, Processed,
     SdJwt, SdJwtBuilder, SdJwtError, SdJwtJson,
 };
+use crate::cause::quoted;
 use crate::jose::{Jwk, JwsHeader, Signer};
 use crate::status_list::Status;
 use crate::vc::{CredentialError, CredentialV2, JwtClaims};
@@ -26,7 +27,7 @@ pub enum SdJwtCredentialV2Error {
     #[error(transparent)]
     SdJwt(#[from] SdJwtError),
     /// The `typ` is present and is not `vc+sd-jwt` (nor one the caller accepts).
-    #[error("header `typ` is {0:?}, not `vc+sd-jwt`")]
+    #[error("header `typ` is {}, not `vc+sd-jwt`", quoted(.0))]
     UnexpectedTyp(String),
     /// A claim that must not be selectively disclosed came from a disclosure.
     #[error("`{0}` must not be selectively disclosed")]

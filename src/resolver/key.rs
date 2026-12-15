@@ -11,6 +11,7 @@ use url::Url;
 
 use super::dereference::{public_key, verification_method_in};
 use super::{DereferenceError, Resolver};
+use crate::cause::quoted;
 use crate::did::{Did, DidDocument, DidError, DidUrl, VerificationRelationship};
 use crate::jose::{CompactJws, Jwk, JwsHeader, base64url};
 
@@ -370,10 +371,10 @@ pub enum KeyReferenceError {
     #[error("the token names no key: no `kid`, `jwk`, `x5c` or `jku`")]
     Missing,
     /// The `kid` is a `#fragment` and `iss` is not a DID to resolve it against.
-    #[error("`kid` {0:?} is relative and `iss` is not a DID")]
+    #[error("`kid` {} is relative and `iss` is not a DID", quoted(.0))]
     RelativeKidWithoutIssuer(String),
     /// The `kid` is neither a DID URL nor anything else the token resolves it with.
-    #[error("`kid` {kid:?} is not a DID URL: {source}")]
+    #[error("`kid` {} is not a DID URL: {source}", quoted(.kid))]
     InvalidKid {
         /// The `kid`.
         kid: String,

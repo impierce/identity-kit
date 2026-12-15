@@ -2153,6 +2153,58 @@ async fn headers_with_one_kid_name_one_key() {
     }
 }
 
+/// What no signature covers reaches an error message quoted, escaped and cut: an unprotected
+/// `kid`, and the header of an entry anyone can add.
+#[tokio::test]
+async fn unsigned_text_is_quoted_and_cut_in_errors() {
+    let keys = keys().await;
+    let (validator, _) = validator(&keys);
+    let text = format!("evil\nline {}", "A".repeat(300));
+    let shown = format!("{:?}…", &text[..64]);
+
+    // An unprotected `kid`.
+    let payload = json!({"iss": ISSUER, "vct": VCT, "iat": issued_at().unix_seconds()});
+    let unnamed = JwsHeader::new(ES256).with_typ(TYP);
+    let sd_jwt = SdJwtBuilder::new(payload.as_object().unwrap().clone())
+        .sign_json(&[(&unnamed, &keys.es256 as &dyn Signer)])
+        .await
+        .unwrap();
+    let kid = changed(&sd_jwt, "/signatures/0/header", |header| {
+        header["kid"] = json!(text);
+    });
+    let message = validator
+        .validate_json(&kid, &options())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains(&shown), "{message}");
+    assert!(!message.contains('\n') && message.len() < 300, "{message}");
+
+    // The `typ` of an added entry, of either credential type.
+    let typ = |expected: &str| {
+        format!(
+            "signature 2 in \"ES256\" did not validate: header `typ` is {shown}, not `{expected}`"
+        )
+    };
+    let header = json!({"alg": "ES256", "typ": text, "kid": keys.second_es256.kid().unwrap()});
+    let added = cosigned(&issue(&keys).await, &header, &keys.second_es256).await;
+    let error = validator
+        .validate_json(&added, &options())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), typ(TYP));
+    let v2 = builder_v2()
+        .sign_json(&[&keys.es256, &keys.ml_dsa])
+        .await
+        .unwrap();
+    let added = cosigned(&v2, &header, &keys.second_es256).await;
+    let error = validator
+        .validate_json_v2(&added, &options())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), typ("vc+sd-jwt"));
+}
+
 /// A signer that counts how often it is asked to sign.
 struct Counting<S>(S, AtomicUsize);
 

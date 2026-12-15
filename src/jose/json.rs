@@ -9,6 +9,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::{CompactJws, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, strict_json};
+use crate::cause::quoted;
 
 /// A JWS in the JWS JSON Serialization (RFC 7515 §7.2), decoded but not verified: a payload and
 /// the signatures over it, each with a protected header of its own.
@@ -484,8 +485,8 @@ impl JsonSignature {
     pub fn to_compact(&self) -> Result<String, JwsError> {
         if let Some(name) = self.unprotected.keys().next() {
             return Err(invalid(format!(
-                "`{name}` in the unprotected header, which the compact serialization cannot \
-                 carry"
+                "{} in the unprotected header, which the compact serialization cannot carry",
+                quoted(name)
             )));
         }
         Ok(self.signed_compact())

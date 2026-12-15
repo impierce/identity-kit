@@ -971,4 +971,30 @@ fn display_of_references_and_errors() {
             .to_string()
             .contains("`x5t#S256`")
     );
+
+    // A `kid` is whatever the token says, in an unprotected header too: quoted, escaped and
+    // cut.
+    let refused = |kid: &str| {
+        let header: JwsHeader =
+            serde_json::from_value(json!({"alg": "EdDSA", "kid": kid})).unwrap();
+        KeyReference::header_candidates(&header, None)
+            .unwrap_err()
+            .to_string()
+    };
+    let kid = format!("evil\nline {}", "A".repeat(300));
+    assert_eq!(
+        refused(&kid),
+        format!(
+            "`kid` {:?}… is not a DID URL: missing `did:` scheme prefix",
+            &kid[..64]
+        )
+    );
+    let relative = format!("#{kid}");
+    assert_eq!(
+        refused(&relative),
+        format!(
+            "`kid` {:?}… is relative and `iss` is not a DID",
+            &relative[..64]
+        )
+    );
 }
