@@ -9,9 +9,10 @@ use crate::vc::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use super::credential::json_headers;
 use super::{
     ClaimPath, Confirmation, Disclosure, HashAlgorithm, KeyBinding, PathComponent, Processed,
-    SdJwt, SdJwtBuilder, SdJwtError,
+    SdJwt, SdJwtBuilder, SdJwtError, SdJwtJson,
 };
 use crate::jose::{Jwk, JwsHeader, Signer};
 use crate::status_list::Status;
@@ -574,13 +575,52 @@ impl SdJwtCredentialV2Builder {
         self,
         signer: &dyn Signer,
     ) -> Result<SdJwtCredentialV2, SdJwtCredentialV2Error> {
+        let mut header = JwsHeader::for_signer(signer).with_typ(SdJwtCredentialV2::TYP);
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        header.kid = kid.or(header.kid);
+        let sd_jwt = builder.sign(&header, signer).await?;
+        SdJwtCredentialV2::from_sd_jwt(sd_jwt)
+    }
+
+    /// The credential in the general JWS JSON Serialization (RFC 9901 §8.3), signed once with
+    /// each of `signers`: every signature under its signer's `alg`, `typ: vc+sd-jwt` and what
+    /// names that signer's key, as [`sign`](Self::sign) sets it. An issuer with a classic and
+    /// a post-quantum key signs one credential with both this way.
+    ///
+    /// A `kid` given to the builder names one key, so it is used with one signer only.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`](Self::sign) and [`SdJwtBuilder::sign_json`]. [`SdJwtError::Format`] when the
+    /// builder was given a `kid` and there are several signers.
+    ///
+    /// # Panics
+    ///
+    /// Never: the claims always serialize to a JSON object.
+    pub async fn sign_json(
+        self,
+        signers: &[&dyn Signer],
+    ) -> Result<SdJwtJson, SdJwtCredentialV2Error> {
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        let headers = json_headers(signers, kid.as_deref(), SdJwtCredentialV2::TYP)?;
+        let signers: Vec<_> = headers.iter().zip(signers.iter().copied()).collect();
+        let sd_jwt = builder.sign_json(&signers).await?;
+        // The credential reads back under each signature alike: the headers differ in what
+        // names the key alone.
+        if let Some(first) = sd_jwt.signatures().first() {
+            SdJwtCredentialV2::from_sd_jwt(sd_jwt.member(first)?)?;
+        }
+        Ok(sd_jwt)
+    }
+
+    /// The claims in an [`SdJwtBuilder`] that conceals what this builder was told to, and the
+    /// `kid` this builder was given.
+    fn into_sd_jwt_builder(self) -> Result<(SdJwtBuilder, Option<String>), SdJwtCredentialV2Error> {
         self.check_concealed()?;
         let Value::Object(claims) = serde_json::to_value(self.claims()).expect("claims serialize")
         else {
             unreachable!("a struct serializes to an object")
         };
-        let mut header = JwsHeader::for_signer(signer).with_typ(SdJwtCredentialV2::TYP);
-        header.kid = self.kid.or(header.kid);
         let mut builder = SdJwtBuilder::new(claims)
             .with_decoys(self.decoys)
             .with_hash_algorithm(self.alg);
@@ -590,8 +630,7 @@ impl SdJwtCredentialV2Builder {
         if let Some(salts) = self.salts {
             builder = builder.with_salt_generator(salts);
         }
-        let sd_jwt = builder.sign(&header, signer).await?;
-        SdJwtCredentialV2::from_sd_jwt(sd_jwt)
+        Ok((builder, self.kid))
     }
 }
 

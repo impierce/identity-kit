@@ -12,7 +12,7 @@ use url::Url;
 use super::dereference::{public_key, verification_method_in};
 use super::{DereferenceError, Resolver};
 use crate::did::{Did, DidDocument, DidError, DidUrl, VerificationRelationship};
-use crate::jose::{CompactJws, Jwk, base64url};
+use crate::jose::{CompactJws, Jwk, JwsHeader, base64url};
 
 /// Where a token says the key that signed it is (ADR 0006).
 ///
@@ -122,7 +122,20 @@ impl KeyReference {
     ///
     /// As [`from_jws`](Self::from_jws), when no parameter makes a reference.
     pub fn candidates(jws: &CompactJws, iss: Option<&str>) -> Result<Vec<Self>, KeyReferenceError> {
-        let header = jws.header();
+        Self::header_candidates(jws.header(), iss)
+    }
+
+    /// [`candidates`](Self::candidates) for a JOSE Header that is not the header of a compact
+    /// JWS: the one of a signature in the JWS JSON Serialization
+    /// ([`JsonSignature::header`](crate::jose::JsonSignature::header)), say.
+    ///
+    /// # Errors
+    ///
+    /// As [`candidates`](Self::candidates).
+    pub fn header_candidates(
+        header: &JwsHeader,
+        iss: Option<&str>,
+    ) -> Result<Vec<Self>, KeyReferenceError> {
         let mut candidates = Vec::new();
         let (mut kid_error, mut error) = (None, None);
         let mut key_set = None;
@@ -478,8 +491,19 @@ pub(crate) async fn resolve_jws_key<R: KeyResolver + ?Sized>(
     role: KeyRole,
     now: i64,
 ) -> Result<(KeyReference, Jwk), JwsKeyError> {
+    resolve_header_key(resolver, jws.header(), iss, role, now).await
+}
+
+/// [`resolve_jws_key`] for a JOSE Header ([`KeyReference::header_candidates`]).
+pub(crate) async fn resolve_header_key<R: KeyResolver + ?Sized>(
+    resolver: &R,
+    header: &JwsHeader,
+    iss: Option<&str>,
+    role: KeyRole,
+    now: i64,
+) -> Result<(KeyReference, Jwk), JwsKeyError> {
     let mut unsupported = None;
-    for reference in KeyReference::candidates(jws, iss).map_err(JwsKeyError::Reference)? {
+    for reference in KeyReference::header_candidates(header, iss).map_err(JwsKeyError::Reference)? {
         match resolver.resolve_key_at(&reference, role, now).await {
             Ok(key) => return Ok((reference, key)),
             Err(source) if source.is_unsupported() => {

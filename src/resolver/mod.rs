@@ -168,6 +168,8 @@ pub use jwks::{JwksError, JwksResolver};
 pub use jwt::{
     IssuerBinding, JwtValidationError, JwtValidationOptions, JwtValidator, ValidatedJwt,
 };
+#[cfg(feature = "sd-jwt")]
+pub(crate) use key::resolve_header_key;
 pub use key::{
     CompositeKeyResolver, DocumentKeyResolver, JwkResolver, KeyReference, KeyReferenceError,
     KeyResolutionError, KeyResolver, KeyRole,

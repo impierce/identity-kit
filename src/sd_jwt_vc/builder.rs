@@ -5,8 +5,8 @@ use core::fmt;
 use serde_json::{Map, Value};
 
 use super::sd_jwt::{ELLIPSIS_KEY, SD_KEY};
-use super::{ClaimPath, Disclosure, HashAlgorithm, SdJwt, SdJwtError};
-use crate::jose::{JwsHeader, Signer, base64url, encode_compact};
+use super::{ClaimPath, Disclosure, HashAlgorithm, SdJwt, SdJwtError, SdJwtJson};
+use crate::jose::{JwsHeader, Signer, base64url, encode_compact, encode_json};
 
 /// Turns a claims set into an SD-JWT payload and its disclosures: the claims at the paths
 /// given to [`conceal`](Self::conceal) are replaced by digests, children before parents, so
@@ -185,6 +185,30 @@ impl SdJwtBuilder {
             crate::vc::Jwt::new(jwt).expect("a freshly encoded JWS decodes"),
             encoded.disclosures,
         ))
+    }
+
+    /// The SD-JWT in the general JWS JSON Serialization (RFC 9901 §8.3): the payload signed
+    /// once with each of `signers` under its header, with every disclosure. Each signature has
+    /// its own `alg` and `kid`, so one credential can be signed in several algorithms.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode`](Self::encode), or [`SdJwtError::Jws`] with what
+    /// [`encode_json`](crate::jose::encode_json) refuses: no signer, too many, a header whose
+    /// `alg` is not its signer's, a signer that fails. [`SdJwtError::Format`] for a header
+    /// with `disclosures` or `kb_jwt`, which are unprotected header parameters.
+    ///
+    /// # Panics
+    ///
+    /// Never: the payload is a JSON object.
+    pub async fn sign_json(
+        self,
+        signers: &[(&JwsHeader, &dyn Signer)],
+    ) -> Result<SdJwtJson, SdJwtError> {
+        let encoded = self.encode()?;
+        let payload = serde_json::to_vec(&encoded.payload).expect("a JSON object serializes");
+        let jws = encode_json(&payload, signers).await?;
+        SdJwtJson::assemble(jws, encoded.disclosures, None)
     }
 
     /// Whether `path` is to be concealed, marking the pattern that matched it.

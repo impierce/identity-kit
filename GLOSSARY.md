@@ -77,6 +77,13 @@ The extension point that turns a key reference into a verified public key, under
 The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party, checked before the signer's key is resolved.
 _Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)
 
+**JWS JSON Serialization**:
+A JWS as a JSON object: one payload under one signature (flattened) or several (general), each with a protected header of its own and an unprotected one (RFC 7515 §7.2; `JsonJws`).
+_Avoid_: JSON JWS, multi-signature JWT
+
+**Protected header**:
+The header parameters of a JWS signature that the signature covers. An unprotected header, which only the JWS JSON Serialization has, is covered by nothing and can be changed by whoever handles the token.
+
 ### Credentials
 
 **Verifiable credential**:
@@ -102,7 +109,11 @@ _Avoid_: Relying party (an OpenID term, used only in OpenID contexts)
 The entity the claims of a verifiable credential are about; not necessarily the holder.
 
 **SD-JWT**:
-A JWT with selectively disclosable claims, issued with disclosures and presented with the subset the holder chooses (RFC 9901).
+A JWT with selectively disclosable claims, issued with disclosures and presented with the subset the holder chooses (RFC 9901). Compact (`SdJwt`), or in the JWS JSON Serialization with one or several issuer signatures (`SdJwtJson`).
+
+**Counting signature**:
+A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accepts: it must validate. A signature in any other algorithm is ignored, and nothing is concluded from it (ADR 0013).
+_Avoid_: Valid signature (a counting signature may fail), required signature
 
 **Disclosure**:
 The salted, base64url-encoded claim an SD-JWT conceals by its digest and reveals only when the holder includes it.

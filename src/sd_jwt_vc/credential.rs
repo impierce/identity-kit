@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use super::{
     ClaimPath, Disclosure, HashAlgorithm, KeyBinding, PathComponent, Processed, SdJwt,
-    SdJwtBuilder, SdJwtError,
+    SdJwtBuilder, SdJwtError, SdJwtJson,
 };
 use crate::did::DidUrl;
 use crate::jose::{Jwk, JwsHeader, Signer};
@@ -620,10 +620,42 @@ impl SdJwtVcBuilder {
     /// [`SdJwtVcError::InvalidClaim`], [`SdJwtError::NotConcealable`], and the errors of
     /// [`SdJwtBuilder::sign`].
     pub async fn sign(self, signer: &dyn Signer) -> Result<SdJwtVc, SdJwtVcError> {
+        let mut header = JwsHeader::for_signer(signer).with_typ(TYP);
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        header.kid = kid.or(header.kid);
+        let sd_jwt = builder.sign(&header, signer).await?;
+        SdJwtVc::from_sd_jwt(sd_jwt)
+    }
+
+    /// The credential in the general JWS JSON Serialization (RFC 9901 §8.3), signed once with
+    /// each of `signers`: every signature under its signer's `alg`, `typ: dc+sd-jwt` and what
+    /// names that signer's key, as [`sign`](Self::sign) sets it. An issuer with a classic and
+    /// a post-quantum key signs one credential with both this way.
+    ///
+    /// A `kid` given to the builder names one key, so it is used with one signer only.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`](Self::sign) and [`SdJwtBuilder::sign_json`]. [`SdJwtError::Format`] when the
+    /// builder was given a `kid` and there are several signers.
+    pub async fn sign_json(self, signers: &[&dyn Signer]) -> Result<SdJwtJson, SdJwtVcError> {
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        let headers = json_headers(signers, kid.as_deref(), TYP)?;
+        let signers: Vec<_> = headers.iter().zip(signers.iter().copied()).collect();
+        let sd_jwt = builder.sign_json(&signers).await?;
+        // The credential reads back under each signature alike: the headers differ in what
+        // names the key alone.
+        if let Some(first) = sd_jwt.signatures().first() {
+            SdJwtVc::from_sd_jwt(sd_jwt.member(first)?)?;
+        }
+        Ok(sd_jwt)
+    }
+
+    /// The claims, checked, in an [`SdJwtBuilder`] that conceals what this builder was told
+    /// to, and the `kid` this builder was given.
+    fn into_sd_jwt_builder(self) -> Result<(SdJwtBuilder, Option<String>), SdJwtVcError> {
         self.claims.check()?;
         self.check_concealed()?;
-        let mut header = JwsHeader::for_signer(signer).with_typ(TYP);
-        header.kid = self.kid.or(header.kid);
         let mut builder = SdJwtBuilder::new(self.claims.to_map())
             .with_decoys(self.decoys)
             .with_hash_algorithm(self.alg);
@@ -633,9 +665,32 @@ impl SdJwtVcBuilder {
         if let Some(salts) = self.salts {
             builder = builder.with_salt_generator(salts);
         }
-        let sd_jwt = builder.sign(&header, signer).await?;
-        SdJwtVc::from_sd_jwt(sd_jwt)
+        Ok((builder, self.kid))
     }
+}
+
+/// One protected header per signer for a credential in the JWS JSON Serialization: its `alg`,
+/// `typ` and what names its key ([`JwsHeader::for_signer`]). `kid`, the one given to a
+/// credential builder, replaces the `kid` of a single signer.
+pub(super) fn json_headers(
+    signers: &[&dyn Signer],
+    kid: Option<&str>,
+    typ: &str,
+) -> Result<Vec<JwsHeader>, SdJwtError> {
+    if kid.is_some() && signers.len() > 1 {
+        return Err(SdJwtError::Format(format!(
+            "one `kid` was given for {} signers; each signature is named by its signer",
+            signers.len()
+        )));
+    }
+    Ok(signers
+        .iter()
+        .map(|signer| {
+            let mut header = JwsHeader::for_signer(*signer).with_typ(typ);
+            header.kid = kid.map(str::to_owned).or(header.kid);
+            header
+        })
+        .collect())
 }
 
 impl fmt::Debug for SdJwtVcBuilder {

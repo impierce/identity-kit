@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "jws_json"
+path = "fuzz_targets/jws_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ecdsa_der"
 path = "fuzz_targets/ecdsa_der.rs"
 test = false
