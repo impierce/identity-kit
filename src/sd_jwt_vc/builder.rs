@@ -199,8 +199,8 @@ impl SdJwtBuilder {
     /// [`SdJwtJson::into_flattened`] makes it the flattened one (§8.2).
     ///
     /// The headers and the disclosures are checked before the first signer is asked to sign,
-    /// so that a refused call has used no key, and so that what comes out is an SD-JWT a
-    /// validator of this crate does not refuse for them:
+    /// so that a call refused for them has used no key, and so that what comes out is an
+    /// SD-JWT a validator of this crate does not refuse for them:
     ///
     /// - every header has the same `typ`, as it is written, or none has one;
     /// - of several signers, each header names its key: a `kid`, or a `jwk`, `x5c` or `jku`
