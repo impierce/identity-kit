@@ -56,8 +56,9 @@
 //! [`validate_json_v2`](SdJwtCredentialValidator::validate_json_v2) run the same checks, the
 //! first two for each signature that counts: with
 //! [`SdJwtValidationOptions::accepted_algorithms`] set, a signature in another algorithm is
-//! ignored, its key never looked up; every other one must validate as the signature of a
-//! compact SD-JWT does, and at least one must. The accepted algorithms say which signatures
+//! ignored, its key never looked up, unless it is the only one: that one is refused as the
+//! signature of a compact SD-JWT is. Every other signature must validate as the signature of
+//! a compact SD-JWT does, and at least one must. The accepted algorithms say which signatures
 //! count, not that a signature in each of them is there:
 //! [`SdJwtValidationOptions::required_algorithms`] does. No two counting signatures may be
 //! made with one key, and all of them are by one issuer. Each signature is reported as a
@@ -220,8 +221,9 @@ pub struct SdJwtValidationOptions {
     ///
     /// Of the signatures of a JWS JSON serialized SD-JWT, the list selects the ones that
     /// count: a signature in another algorithm is [ignored](SignatureOutcome::Ignored), not
-    /// refused ([`SdJwtCredentialValidator::validate_json`]). It does not say that a signature
-    /// in each of its algorithms is there: that is
+    /// refused ([`SdJwtCredentialValidator::validate_json`]), unless it is the only signature
+    /// of the SD-JWT, which is refused as that of a compact SD-JWT. It does not say that a
+    /// signature in each of its algorithms is there: that is
     /// [`required_algorithms`](Self::required_algorithms).
     ///
     /// Without a list, every signature counts, one in an algorithm this build does not know
@@ -698,8 +700,11 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// - [`accepted_algorithms`](SdJwtValidationOptions::accepted_algorithms) says which
     ///   signatures count. With a list, a signature in another algorithm, or in one this
     ///   crate does not know, is [ignored](SignatureOutcome::Ignored): its key is not resolved
-    ///   and it is not verified. Without a list, every signature counts, and one in an
-    ///   algorithm this crate does not know fails.
+    ///   and it is not verified. The only signature of an SD-JWT is not ignored but refused,
+    ///   as that of a compact SD-JWT: [`ValidationError::DisallowedAlgorithm`], or
+    ///   [`JwsError::UnsupportedAlgorithm`] for an algorithm this crate does not know. Without
+    ///   a list, every signature counts, and one in an algorithm this crate does not know
+    ///   fails.
     /// - Every signature that counts must validate as the signature of a compact SD-JWT
     ///   does: its protected header carries the `typ`, its key is found from its `kid` or
     ///   another reference, verifies the signature and belongs to the issuer. Its unprotected
