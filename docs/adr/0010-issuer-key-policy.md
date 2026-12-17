@@ -96,10 +96,14 @@ Three facts about the code shape the design:
    others", and one that carries `x5c` beside a `kid` validates through the key set, as SD-JWT
    VC requires.
 
-   The other three methods, which carry no Issuer, consult the policy with `None`. A wrapper
-   that does not forward `resolve_key_for` (one written before this ADR) therefore reaches
-   the policy without an Issuer: the policy decides what that may resolve, and a policy
-   written per Issuer refuses it. The policy fails closed.
+   The other three methods, which carry no Issuer, consult the policy with `None`, and so does
+   a wrapper that does not forward `resolve_key_for` (one written before this ADR). The
+   policy then goes by the Issuer the reference names: `IssuerPolicy` holds a key set to the
+   entry of the Issuer URL it carries, a verification method to the entry of its DID, and a
+   chain to the entry its certificate names (decision 5). A listed Issuer keeps its rules
+   without its `iss`: an Issuer held to chains is not accepted through its key set by a
+   fallback that resolves key sets. Only a key by value or a `jku`, which name no Issuer, go
+   to the fallback, and are refused without one.
 
    The policy is a trait, like the other extension points (ADR 0006): an application writes
    its rules over its own configuration. It is synchronous: a policy reads configuration the
@@ -154,7 +158,9 @@ Three facts about the code shape the design:
    A leaf that does not parse is refused. Placing selects a resolver and nothing else: the
    credential's Issuer is still the subject of the leaf, and for an SD-JWT with several
    signatures their certificates must still have one subject along one issuer path
-   (ADR 0014). Any other reference in a token without an Issuer goes to the fallback.
+   (ADR 0014). A key set or a verification method in a token without an Issuer is held to
+   the entry of the Issuer it names (decision 2); a key by value or a `jku` goes to the
+   fallback.
 
 6. **Holder keys are not Issuer keys.** The policy receives the `KeyRole`. `IssuerPolicy`
    resolves `KeyRole::Subject` (a presentation's holder, a key binding JWT whose `cnf` names

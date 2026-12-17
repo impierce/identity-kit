@@ -74,7 +74,7 @@ _Avoid_: `kid` when the other forms are meant
 The extension point that turns a key reference into a verified public key, under a required verification relationship (`KeyResolver`).
 
 **Key resolution policy**:
-Which key resolution mechanisms and trust anchors a verifier allows for each Issuer (`IssuerKeyPolicy`, `IssuerPolicy`), so that a token cannot choose how its Issuer is verified by carrying `x5c` or not (SD-JWT VC, Security Considerations). `PolicyKeyResolver` applies it.
+Which key resolution mechanisms and trust anchors a verifier allows for each Issuer (`IssuerKeyPolicy`, `IssuerPolicy`), so that a token cannot choose how its Issuer is verified by carrying `x5c` or not (SD-JWT VC, Security Considerations).
 _Avoid_: Trust policy (which subject may issue which credential, a decision the crate leaves to the application)
 
 **Accepted algorithms**:

@@ -130,6 +130,8 @@ enum Names {
     KeySet,
     /// `x5c` and `kid`.
     Both,
+    /// The key itself, in `jwk`: a reference that names no Issuer.
+    ByValue,
 }
 
 /// A JWT naming its key as `names` says, signed by the leaf key, with `iss`.
@@ -142,6 +144,12 @@ async fn token(keys: &Keys, names: Names, iss: Option<&str>) -> String {
         Names::Chain => JwsHeader::for_signer(&keys.certified),
         Names::KeySet => JwsHeader::for_signer(&keys.in_key_set),
         Names::Both => JwsHeader::for_signer(&keys.certified).with_kid("key-1"),
+        Names::ByValue => {
+            let mut header = JwsHeader::for_signer(&keys.in_key_set);
+            header.kid = None;
+            header.jwk = Some(keys.public.clone());
+            header
+        }
     }
     .with_typ("JWT");
     encode_compact(&header, &payload, &keys.in_key_set)
@@ -486,6 +494,18 @@ async fn a_did_issuer_is_held_to_its_did_document() {
     let request = KeyRequest::new(&method, KeyRole::Issuer, DEFAULT_TIME)
         .with_issuer(Some("did:example:issuer"));
     assert!(policy.resolver_for(&request).is_ok());
+
+    // Without an Issuer, a verification method is held to the entry of its DID.
+    let without = KeyRequest::new(&method, KeyRole::Issuer, DEFAULT_TIME);
+    assert!(policy.resolver_for(&without).is_ok());
+    let other = KeyReference::DidUrl("did:example:other#key-1".parse().unwrap());
+    let Err(refused) = policy.resolver_for(&KeyRequest::new(&other, KeyRole::Issuer, 0)) else {
+        panic!("an unlisted DID without a fallback");
+    };
+    assert_eq!(
+        refused.reason(),
+        "did:example:other#key-1 for `did:example:other`, which it does not list"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,23 +545,42 @@ impl<R: KeyResolver> KeyResolver for Unforwarding<R> {
     }
 }
 
-/// The Issuer reaches the policy through the wrappers of the crate; behind a wrapper that
-/// does not forward it, the policy is asked without one, and refuses what it cannot place.
+/// The Issuer reaches the policy through the wrappers of the crate. Behind a wrapper that
+/// does not forward it, the policy goes by the Issuer the reference names: a listed Issuer
+/// keeps its rules, and a reference that names none reaches the fallback.
 #[tokio::test]
 async fn the_issuer_reaches_the_policy_through_wrappers() {
     let keys = keys();
-    let policy =
-        || PolicyKeyResolver::new(IssuerPolicy::new().with_key_set(url(ISSUER), key_sets(&keys)));
-    let key_set = token(&keys, Names::KeySet, Some(ISSUER)).await;
-
-    assert!(is_key_set(
-        &validate(Arc::new(policy()), &key_set).await.unwrap()
-    ));
-    assert!(is_key_set(
-        &validate(Box::new(policy()), &key_set).await.unwrap()
-    ));
-    let composite = CompositeKeyResolver::new().with(policy());
-    assert!(is_key_set(&validate(composite, &key_set).await.unwrap()));
+    // `https://example.com` through its key set; anything else by value, as for self-issued
+    // tokens.
+    let policy = || {
+        PolicyKeyResolver::new(
+            IssuerPolicy::new()
+                .with_key_set(url(ISSUER), key_sets(&keys))
+                .with_fallback(JwkResolver),
+        )
+    };
+    // A key by value names no Issuer: only the `iss` of the token tells the policy that it
+    // is `https://example.com`'s, which is not held to keys by value.
+    let by_value = token(&keys, Names::ByValue, Some(ISSUER)).await;
+    for error in [
+        validate(Arc::new(policy()), &by_value).await.unwrap_err(),
+        validate(Box::new(policy()), &by_value).await.unwrap_err(),
+        validate(CompositeKeyResolver::new().with(policy()), &by_value)
+            .await
+            .unwrap_err(),
+    ] {
+        let (key, _) = refusal(&error).unwrap_or_else(|| panic!("{error:?}"));
+        assert!(matches!(key, KeyReference::Jwk(_)));
+    }
+    // Without the Issuer, the fallback resolves it, and only the binding to `iss` refuses it.
+    let error = validate(Unforwarding(policy()), &by_value)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, JwtValidationError::KeyNotIssuers { .. }),
+        "{error:?}"
+    );
 
     // A refusal ends the search of a composite: the resolvers after the policy are not asked.
     let chain = token(&keys, Names::Chain, Some(ISSUER)).await;
@@ -551,17 +590,24 @@ async fn the_issuer_reaches_the_policy_through_wrappers() {
     let error = validate(composite, &chain).await.unwrap_err();
     assert!(refusal(&error).is_some(), "{error:?}");
 
-    // Fails closed: without the Issuer, the key set of `https://example.com` is a reference
-    // the policy cannot place.
-    let error = validate(Unforwarding(policy()), &key_set)
+    // A key set names its Issuer, so behind the wrapper its Issuer keeps its rules: allowed
+    // when it is held to its key set, refused when it is held to chains, even with a fallback
+    // that resolves key sets.
+    let key_set = token(&keys, Names::KeySet, Some(ISSUER)).await;
+    let reference = validate(Unforwarding(policy()), &key_set).await.unwrap();
+    assert!(is_key_set(&reference));
+    let held_to_chains = PolicyKeyResolver::new(
+        IssuerPolicy::new()
+            .with_chains(url(ISSUER), chains(&keys))
+            .with_fallback(key_sets(&keys)),
+    );
+    let error = validate(Unforwarding(held_to_chains), &key_set)
         .await
         .unwrap_err();
     let (_, refused) = refusal(&error).unwrap_or_else(|| panic!("{error:?}"));
-    assert!(
-        refused
-            .reason()
-            .ends_with("for a token that claims no Issuer"),
-        "{refused}"
+    assert_eq!(
+        refused.reason(),
+        "its key set for `https://example.com/`, which it holds to others"
     );
 }
 

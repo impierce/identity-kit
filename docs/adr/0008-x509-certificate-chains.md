@@ -103,7 +103,8 @@ anchor merely because it is included there)". It adds three things that shape th
 
 6. **The verifier's resolvers choose the mechanism.** `KeyReference::candidates` lists every
    reference a header makes, and a validator takes the first its resolver handles
-   (`KeyResolutionError::Unsupported` moves on, any other error ends the search). A verifier
+   (`KeyResolutionError::Unsupported` moves on, as does `KeyResolutionError::Refused` since ADR
+   0010; any other error ends the search). A verifier
    configured with `X509Resolver` alone is a HAIP verifier; one with `JwksResolver` alone
    ignores chains. `from_jws` stays the first candidate.
    The choice is per verifier, not per issuer: a verifier with both resolvers accepts an

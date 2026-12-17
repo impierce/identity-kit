@@ -550,7 +550,8 @@ pub trait KeyResolver: Send + Sync {
     ///
     /// A resolver that wraps another one forwards this method as it does
     /// [`resolve_key_at`](Self::resolve_key_at): left to the default, a policy behind it would
-    /// be asked without an Issuer, and a policy written per Issuer refuses that.
+    /// be asked without an Issuer, and could go only by the Issuer the reference names, if
+    /// any.
     ///
     /// # Errors
     ///

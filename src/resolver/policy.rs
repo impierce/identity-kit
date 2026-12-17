@@ -50,8 +50,11 @@ pub trait IssuerKeyPolicy: Send + Sync {
     ///
     /// The Issuer is the `iss` of the token as the token writes it, or `None` for a token
     /// without one and for a call that carries none ([`KeyResolver::resolve_key_at`], or a
-    /// wrapper that does not forward [`KeyResolver::resolve_key_for`]). A policy written per
-    /// Issuer refuses what it cannot place, so a missing Issuer fails closed.
+    /// wrapper that does not forward [`KeyResolver::resolve_key_for`]). Without one, a policy
+    /// goes by the Issuer the reference names, if it names one: [`IssuerPolicy`] holds a key
+    /// set to the entry of its Issuer URL, a verification method to the entry of its DID and a
+    /// chain to the entry its certificate names, and refuses anything else unless it has a
+    /// fallback.
     ///
     /// # Errors
     ///
@@ -235,6 +238,12 @@ fn unix_now() -> i64 {
 /// validated by the resolver of that Issuer, and the credential's Issuer is still the subject
 /// of the certificate, not the entry.
 ///
+/// A request without an Issuer (from a wrapper that does not forward
+/// [`KeyResolver::resolve_key_for`], say) holds a key set to the entry of the Issuer URL it
+/// carries and a verification method to the entry of its DID, so a listed Issuer is not sent
+/// to the fallback for want of its `iss`. A key by value or a `jku`, which name no Issuer,
+/// go to the fallback.
+///
 /// # Examples
 ///
 /// ```
@@ -411,8 +420,18 @@ impl IssuerKeyPolicy for IssuerPolicy {
             }
             KeyRole::Issuer => {}
         }
-        let Some(iss) = request.issuer else {
-            return self.without_issuer(key);
+        let named;
+        let iss = match (request.issuer, key) {
+            (Some(iss), _) => iss,
+            // Without the Issuer of the token (a request made without one, a wrapper that
+            // drops it), a reference that names its Issuer is held to that Issuer's entry:
+            // a listed Issuer keeps its rules, and does not reach the fallback.
+            (None, KeyReference::Jwks { issuer, .. }) => issuer.as_str(),
+            (None, KeyReference::DidUrl(url)) => {
+                named = url.did().to_string();
+                &named
+            }
+            (None, _) => return self.without_issuer(key),
         };
         let refused = |mechanism: &str| {
             PolicyRefusal::new(format!("{mechanism} for `{iss}`, which it holds to others"))
