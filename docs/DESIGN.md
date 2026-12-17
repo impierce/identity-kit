@@ -361,8 +361,15 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   issuer URL of a JWKS; no party, or an `https` URL whose host is a `dNSName` of the first
   certificate, for a certificate chain). A token can carry several references, and the verifier's
   policy picks the mechanism (SD-JWT VC §3.5): `candidates` lists them all and a validator
-  takes the first its resolver handles, so the configured resolvers are the policy. `Jku` is in
-  the enum and resolves to `Unsupported` until implemented.
+  takes the first its resolver handles, so the configured resolvers are the policy. Per Issuer,
+  a `PolicyKeyResolver` applies an `IssuerKeyPolicy` (ADR 0010): the validators ask through
+  `KeyResolver::resolve_key_for` with the token's `iss` in a `KeyRequest`, the policy names the
+  resolver allowed for that Issuer and reference or refuses it, and a refused reference is
+  passed over to the next. `IssuerPolicy` is the table the crate ships: an HTTPS Issuer held
+  to its key set or to chains under its own trust anchors, a DID Issuer to its document, a
+  token without `iss` placed by the DNS names of its leaf certificate, holder keys and
+  unlisted Issuers refused unless a resolver is given for them. `Jku` is in the enum and
+  resolves to `Unsupported` until implemented.
 - X.509 (`x509`, ADR 0008): `X509Resolver` resolves the `x5c` chain of a token to the key of
   its first certificate, for the *Inline X.509 Certificates* mechanism of SD-JWT VC §3.5 that
   HAIP 1.0 mandates (§6.1.1 for SD-JWT VCs, §6.1 for Status List Tokens). The application

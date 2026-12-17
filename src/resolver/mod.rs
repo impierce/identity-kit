@@ -158,6 +158,7 @@ mod dereference;
 mod jwks;
 mod jwt;
 mod key;
+mod policy;
 mod producer;
 mod registry;
 #[cfg(feature = "x509")]
@@ -173,11 +174,12 @@ pub use jwt::{
 };
 pub use key::{
     CompositeKeyResolver, DocumentKeyResolver, IssuerPath, JwkResolver, KeyReference,
-    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
+    KeyReferenceError, KeyRequest, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
 };
 pub(crate) use key::{JwsKeyError, resolve_jws_key};
 #[cfg(feature = "sd-jwt")]
 pub(crate) use key::{header_leaf_and_key_set, resolve_header_key};
+pub use policy::{IssuerKeyPolicy, IssuerPolicy, PolicyKeyResolver, PolicyRefusal};
 pub use producer::{DidProducer, Hosting, MethodCapabilities, ProduceError};
 pub use registry::{Resolver, ResolverBuilder};
 #[cfg(feature = "x509")]

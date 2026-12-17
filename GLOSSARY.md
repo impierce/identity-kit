@@ -73,6 +73,10 @@ _Avoid_: `kid` when the other forms are meant
 **Key resolver**:
 The extension point that turns a key reference into a verified public key, under a required verification relationship (`KeyResolver`).
 
+**Key resolution policy**:
+Which key resolution mechanisms and trust anchors a verifier allows for each Issuer (`IssuerKeyPolicy`, `IssuerPolicy`), so that a token cannot choose how its Issuer is verified by carrying `x5c` or not (SD-JWT VC, Security Considerations). `PolicyKeyResolver` applies it.
+_Avoid_: Trust policy (which subject may issue which credential, a decision the crate leaves to the application)
+
 **Accepted algorithms**:
 The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party: the issuer of a credential, the holder of a presentation or of a key binding JWT, the Status Issuer. The list governs the `alg` of the JWS, not the algorithms the certificates of an `x5c` chain are signed in.
 _Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)

@@ -85,7 +85,8 @@ use crate::jose::{
     JwsVerifier,
 };
 use crate::resolver::{
-    IssuerPath, KeyReference, KeyReferenceError, KeyResolver, KeyRole, resolve_header_key,
+    IssuerPath, KeyReference, KeyReferenceError, KeyRequest, KeyResolver, KeyRole,
+    resolve_header_key,
 };
 use crate::vc::validation::{
     CredentialStatus, StatusCheck, StatusPolicy, TimeOptions, ValidationError, check_algorithm,
@@ -1075,8 +1076,13 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
             KeyReference::Jwk(jwk) => jwk.public(),
             reference => self
                 .resolver
-                .resolve_key_at(reference, KeyRole::Subject, time.now().unix_seconds())
+                .resolve_key_for(&KeyRequest::new(
+                    reference,
+                    KeyRole::Subject,
+                    time.now().unix_seconds(),
+                ))
                 .await
+                .map(|key| key.into_parts().0)
                 .map_err(|source| ValidationError::KeyResolution {
                     key: Box::new(reference.clone()),
                     source,

@@ -110,7 +110,8 @@ anchor merely because it is included there)". It adds three things that shape th
    issuer's `iss` under a chain that names its host as well as under its published key set,
    so every trust anchor can speak for every host it certifies. A verifier that must hold one
    issuer to one mechanism (SD-JWT VC §3.5, Security Considerations) validates with the
-   resolver for that mechanism alone.
+   resolver for that mechanism alone. ADR 0010 replaces that advice: a `PolicyKeyResolver`
+   holds each issuer to the mechanisms and trust anchors its policy allows.
 
 7. **A chain is tried before the issuer's key set and before a key by value.** The order
    becomes: DID URL `kid`, `x5c`, `kid` with an HTTPS `iss`, `jwk`, `jku`. HAIP credentials

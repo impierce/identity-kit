@@ -112,7 +112,9 @@ impl KeyReference {
     /// and an HTTPS `iss`, say. Which one applies is the verifier's policy, not the token's
     /// (SD-JWT VC §3.5): a validator asks its [`KeyResolver`] for each candidate in turn and
     /// takes the first the resolver handles, so the resolvers an application configures are
-    /// that policy. A candidate the resolver handles and fails to resolve ends the search.
+    /// that policy, for every Issuer alike; a [`PolicyKeyResolver`](super::PolicyKeyResolver)
+    /// makes it one per Issuer (ADR 0010). A candidate the resolver handles and fails to
+    /// resolve ends the search; one a policy refuses for the Issuer is passed over.
     ///
     /// A malformed `x5c`, `jwk` or `jku` is skipped when another parameter makes a reference,
     /// as is a `kid` that names nothing by itself. A `kid` that is refused outright ends the
@@ -475,7 +477,8 @@ pub trait KeyResolver: Send + Sync {
     /// since the Unix epoch.
     ///
     /// The validators call this method, with the time they validate at, through
-    /// [`resolve_key_and_path_at`](Self::resolve_key_and_path_at), whose default calls it. The
+    /// [`resolve_key_for`](Self::resolve_key_for), whose default calls it by way of
+    /// [`resolve_key_and_path_at`](Self::resolve_key_and_path_at). The
     /// default ignores the time and calls [`resolve_key`](Self::resolve_key), which is right
     /// for a key that does not depend on it; a resolver whose answer does, such as
     /// `X509Resolver` with the validity periods of certificates, implements it.
@@ -512,7 +515,8 @@ pub trait KeyResolver: Send + Sync {
     ///
     /// The key and its path come from one resolution, so the path is that of the key the
     /// validator verifies, whatever a later call would answer (once a trust list has changed,
-    /// say). The validators call this method, not [`resolve_key_at`](Self::resolve_key_at).
+    /// say). The validators call it through [`resolve_key_for`](Self::resolve_key_for), whose
+    /// default calls it.
     ///
     /// `X509Resolver` (feature `x509`) answers with the path for the chains it resolves. A
     /// resolver that wraps another one forwards this method as it does
@@ -531,6 +535,72 @@ pub trait KeyResolver: Send + Sync {
         self.resolve_key_at(key, role, now)
             .await
             .map(ResolvedKey::new)
+    }
+
+    /// [`resolve_key_and_path_at`](Self::resolve_key_and_path_at) for a [`KeyRequest`], which
+    /// also says which Issuer the token that names the key claims: its `iss`.
+    ///
+    /// The validators call this method; it is the one that sees the Issuer and the reference
+    /// together. The default drops the Issuer and answers
+    /// [`resolve_key_and_path_at`](Self::resolve_key_and_path_at), which is right for a
+    /// resolver that finds a key the same way whoever claims it. A resolver whose answer
+    /// depends on the Issuer implements it: [`PolicyKeyResolver`](super::PolicyKeyResolver)
+    /// holds each Issuer to the key resolution mechanisms and trust anchors a policy allows
+    /// (ADR 0010).
+    ///
+    /// A resolver that wraps another one forwards this method as it does
+    /// [`resolve_key_at`](Self::resolve_key_at): left to the default, a policy behind it would
+    /// be asked without an Issuer, and a policy written per Issuer refuses that.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve_key`](Self::resolve_key), and [`KeyResolutionError::Refused`] when a
+    /// policy does not allow the reference for the Issuer.
+    async fn resolve_key_for(
+        &self,
+        request: &KeyRequest<'_>,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        self.resolve_key_and_path_at(request.key, request.role, request.now)
+            .await
+    }
+}
+
+/// What a validator asks a [`KeyResolver`] for ([`KeyResolver::resolve_key_for`]): the key a
+/// reference names, for a role, at a time, in a token that claims an Issuer.
+///
+/// It is `#[non_exhaustive]`: what a validator knows about the token can grow without
+/// another trait method. Build it with [`new`](Self::new).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct KeyRequest<'a> {
+    /// Where the token says the key is.
+    pub key: &'a KeyReference,
+    /// The role the key plays in the token.
+    pub role: KeyRole,
+    /// The validation time, in seconds since the Unix epoch.
+    pub now: i64,
+    /// The Issuer the token claims, its `iss` as the token writes it; `None` for a token
+    /// without one, such as an SD-JWT VC under a certificate chain, and for a key a token
+    /// names outside its header (the holder key of a `cnf` claim).
+    pub issuer: Option<&'a str>,
+}
+
+impl<'a> KeyRequest<'a> {
+    /// The key `key` names, for `role` at `now`, in a token that claims no Issuer.
+    pub fn new(key: &'a KeyReference, role: KeyRole, now: i64) -> Self {
+        Self {
+            key,
+            role,
+            now,
+            issuer: None,
+        }
+    }
+
+    /// This request, for a token that claims `issuer`; `None` for one that claims none.
+    #[must_use]
+    pub fn with_issuer(mut self, issuer: Option<&'a str>) -> Self {
+        self.issuer = issuer;
+        self
     }
 }
 
@@ -618,7 +688,8 @@ impl IssuerPath {
 /// # Errors
 ///
 /// [`JwsKeyError::Reference`] when the header names no key, and [`JwsKeyError::Resolution`]
-/// with the candidate that failed, or with the first one when the resolver handles none.
+/// with the candidate that failed, or when none resolves, with the first one a policy refused
+/// for `iss` or else the first one, which the resolver does not handle.
 pub(crate) async fn resolve_jws_key<R: KeyResolver + ?Sized>(
     resolver: &R,
     jws: &CompactJws,
@@ -639,13 +710,21 @@ pub(crate) async fn resolve_header_key<R: KeyResolver + ?Sized>(
     role: KeyRole,
     now: i64,
 ) -> Result<(KeyReference, ResolvedKey), JwsKeyError> {
-    let mut unsupported = None;
+    let (mut refused, mut unsupported) = (None, None);
     for reference in KeyReference::header_candidates(header, iss).map_err(JwsKeyError::Reference)? {
-        match resolver
-            .resolve_key_and_path_at(&reference, role, now)
-            .await
-        {
+        let request = KeyRequest::new(&reference, role, now).with_issuer(iss);
+        match resolver.resolve_key_for(&request).await {
             Ok(key) => return Ok((reference, key)),
+            // A reference the policy does not allow for this Issuer is passed over as one no
+            // resolver handles: which mechanism applies is the verifier's choice, not the
+            // token's (SD-JWT VC, Security Considerations). The refusal is what explains a
+            // search that finds nothing.
+            Err(source @ KeyResolutionError::Refused(_)) => {
+                refused.get_or_insert(JwsKeyError::Resolution {
+                    key: Box::new(reference),
+                    source,
+                });
+            }
             Err(source) if source.is_unsupported() => {
                 unsupported.get_or_insert(JwsKeyError::Resolution {
                     key: Box::new(reference),
@@ -660,8 +739,11 @@ pub(crate) async fn resolve_header_key<R: KeyResolver + ?Sized>(
             }
         }
     }
-    // `candidates` is never empty, so a search without a key ended on an unsupported one.
-    Err(unsupported.unwrap_or(JwsKeyError::Reference(KeyReferenceError::Missing)))
+    // `candidates` is never empty, so a search without a key ended on a refused or an
+    // unsupported one.
+    Err(refused
+        .or(unsupported)
+        .unwrap_or(JwsKeyError::Reference(KeyReferenceError::Missing)))
 }
 
 /// Why [`resolve_jws_key`] found no key.
@@ -711,6 +793,13 @@ macro_rules! forward_key_resolver {
                 now: i64,
             ) -> Result<ResolvedKey, KeyResolutionError> {
                 (**self).resolve_key_and_path_at(key, role, now).await
+            }
+
+            async fn resolve_key_for(
+                &self,
+                request: &KeyRequest<'_>,
+            ) -> Result<ResolvedKey, KeyResolutionError> {
+                (**self).resolve_key_for(request).await
             }
         }
     )*};
@@ -989,6 +1078,22 @@ impl KeyResolver for CompositeKeyResolver {
         }
         Err(KeyResolutionError::unsupported(key))
     }
+
+    /// The answer of the first resolver that does not find the key unsupported, each asked
+    /// with the Issuer of `request`. A refusal is an answer: a policy among the resolvers that
+    /// refuses the reference ends the search, and the resolvers after it are not asked.
+    async fn resolve_key_for(
+        &self,
+        request: &KeyRequest<'_>,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        for resolver in &self.resolvers {
+            match resolver.resolve_key_for(request).await {
+                Err(KeyResolutionError::Unsupported(_)) => {}
+                answer => return answer,
+            }
+        }
+        Err(KeyResolutionError::unsupported(request.key))
+    }
 }
 
 /// Why a [`KeyResolver`] found no key.
@@ -999,6 +1104,10 @@ pub enum KeyResolutionError {
     Unsupported(Box<KeyReference>),
     /// The resolver handles the reference and could not find or use the key.
     Failed(Box<dyn Error + Send + Sync + 'static>),
+    /// A policy does not allow the reference for the Issuer of the token
+    /// ([`PolicyKeyResolver`](super::PolicyKeyResolver), ADR 0010). A validator passes over
+    /// it to the next reference the token makes, and reports it when none resolves.
+    Refused(super::PolicyRefusal),
 }
 
 impl KeyResolutionError {
@@ -1026,7 +1135,7 @@ impl KeyResolutionError {
     pub fn inner(&self) -> Option<&(dyn Error + Send + Sync + 'static)> {
         match self {
             Self::Failed(error) => Some(&**error),
-            Self::Unsupported(_) => None,
+            Self::Unsupported(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -1036,6 +1145,7 @@ impl fmt::Display for KeyResolutionError {
         match self {
             Self::Unsupported(reference) => write!(f, "no resolver handles {reference}"),
             Self::Failed(error) => fmt::Display::fmt(error, f),
+            Self::Refused(refusal) => fmt::Display::fmt(refusal, f),
         }
     }
 }
@@ -1044,7 +1154,7 @@ impl Error for KeyResolutionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Failed(error) => error.source(),
-            Self::Unsupported(_) => None,
+            Self::Unsupported(_) | Self::Refused(_) => None,
         }
     }
 }
