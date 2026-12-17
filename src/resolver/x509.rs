@@ -714,13 +714,11 @@ fn jwk_from_spki(der: &[u8]) -> Result<Jwk, X509Error> {
         ED25519 => Jwk::from_ed25519_public(key).map_err(|e| invalid(&e)),
         RSA_ENCRYPTION => {
             let jwk = Jwk::from_pkcs1_der(key).map_err(|e| invalid(&e))?;
+            // `from_pkcs1_der` drops leading zero octets, so the first octet is the top one.
             let (modulus, _) = jwk.rsa_public_components().map_err(|e| invalid(&e))?;
             let bits = modulus
-                .iter()
-                .position(|&byte| byte != 0)
-                .map_or(0, |first| {
-                    (modulus.len() - first) * 8 - modulus[first].leading_zeros() as usize
-                });
+                .first()
+                .map_or(0, |&top| modulus.len() * 8 - top.leading_zeros() as usize);
             if bits < MIN_RSA_BITS {
                 return Err(X509Error::UnsupportedKey(format!(
                     "RSA key of {bits} bits, shorter than {MIN_RSA_BITS}"
@@ -929,7 +927,9 @@ mod tests {
             "https://victim.example:pw@issuer.example/",
             "https://issuer.example\\@victim.example",
             "https://issuer.example?x=https://victim.example",
+            "https://issuer.example/?x=https://victim.example",
             "https://issuer.example#https://victim.example",
+            "https://issuer.example/#https://victim.example",
             // The right host, written as a parser would not write it.
             " https://issuer.example",
             "https://issuer.example ",
@@ -1032,6 +1032,110 @@ mod tests {
         // Without `cA`, `keyCertSign` is not enough.
         assert!(!leaf(usage(false, false, true)).may_issue());
         assert!(!leaf(None).may_issue());
+    }
+
+    /// A DER TLV, for the `SubjectPublicKeyInfo` structures below.
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len().to_be_bytes();
+        let first = len.iter().position(|&b| b != 0).unwrap_or(len.len() - 1);
+        if body.len() >= 0x80 {
+            out.push(0x80 | u8::try_from(len.len() - first).unwrap());
+        }
+        out.extend(&len[first..]);
+        out.extend(body);
+        out
+    }
+
+    /// The `SubjectPublicKeyInfo` of the RSA key with `modulus` and exponent 65537
+    /// (RFC 3279 §2.3.1).
+    fn rsa_spki(modulus: &[u8]) -> Vec<u8> {
+        let mut key = tlv(0x02, modulus);
+        key.extend([0x02, 0x03, 0x01, 0x00, 0x01]);
+        let mut bits = vec![0x00];
+        bits.extend(tlv(0x30, &key));
+        let mut spki = tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+            ],
+        );
+        spki.extend(tlv(0x03, &bits));
+        tlv(0x30, &spki)
+    }
+
+    /// RSA keys are counted by the bits of their modulus, not its octets: 2047 bits fall short
+    /// of the minimum, 2048 bits meet it.
+    #[test]
+    fn rsa_keys_shorter_than_2048_bits_are_refused() {
+        let mut short = vec![0x7f];
+        short.extend([0xff; 255]);
+        assert!(matches!(
+            jwk_from_spki(&rsa_spki(&short)),
+            Err(X509Error::UnsupportedKey(reason)) if reason == "RSA key of 2047 bits, shorter than 2048"
+        ));
+
+        // A modulus with its top bit set takes a leading zero octet as an INTEGER.
+        let mut long = vec![0x00];
+        long.extend([0xff; 256]);
+        let jwk = jwk_from_spki(&rsa_spki(&long)).unwrap();
+        assert_eq!(jwk.rsa_public_components().unwrap().0, [0xff; 256]);
+    }
+
+    /// The Ed25519 public key of RFC 8410 §10.1.
+    #[test]
+    fn reads_an_ed25519_key() {
+        let spki = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=",
+        )
+        .unwrap();
+        let jwk = serde_json::to_value(jwk_from_spki(&spki).unwrap()).unwrap();
+        assert_eq!(
+            jwk,
+            serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE"
+            })
+        );
+    }
+
+    /// The base point `G` of secp256k1 (SEC 2 §2.4.1), as an uncompressed point.
+    #[cfg(feature = "secp256k1")]
+    #[test]
+    fn reads_a_secp256k1_key() {
+        const X: [u8; 32] = [
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ];
+        const Y: [u8; 32] = [
+            0x48, 0x3a, 0xda, 0x77, 0x26, 0xa3, 0xc4, 0x65, 0x5d, 0xa4, 0xfb, 0xfc, 0x0e, 0x11,
+            0x08, 0xa8, 0xfd, 0x17, 0xb4, 0x48, 0xa6, 0x85, 0x54, 0x19, 0x9c, 0x47, 0xd0, 0x8f,
+            0xfb, 0x10, 0xd4, 0xb8,
+        ];
+        // id-ecPublicKey with the named curve secp256k1 (RFC 5480 §2.1.1).
+        let mut spki = tlv(
+            0x30,
+            &[
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
+                0x00, 0x0a,
+            ],
+        );
+        spki.extend(tlv(0x03, &[&[0x00, 0x04][..], &X, &Y].concat()));
+        let jwk = serde_json::to_value(jwk_from_spki(&tlv(0x30, &spki)).unwrap()).unwrap();
+        assert_eq!(
+            (&jwk["kty"], &jwk["crv"]),
+            (&serde_json::json!("EC"), &serde_json::json!("secp256k1"))
+        );
+        assert_eq!(
+            (
+                base64url::decode(jwk["x"].as_str().unwrap()).unwrap(),
+                base64url::decode(jwk["y"].as_str().unwrap()).unwrap()
+            ),
+            (X.to_vec(), Y.to_vec())
+        );
     }
 
     #[test]

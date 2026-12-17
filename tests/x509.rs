@@ -887,6 +887,63 @@ fn chain_limits_and_malformed_certificates() {
     }
 }
 
+/// A P-256 root, `CN=EKU Root`, and two leaves it issued for `example.com` with one key: one
+/// with the extended key usage `serverAuth`, one whose extension holds `SEQUENCE { INTEGER 1 }`
+/// where RFC 5280 §4.2.1.12 has a `SEQUENCE OF KeyPurposeId`. Made with OpenSSL 3.0
+/// (`extendedKeyUsage = serverAuth`, and `2.5.29.37 = DER:30:03:02:01:01`); valid from
+/// 2026-12-17 for 100 years.
+const EKU_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBVzCB/6ADAgECAgEBMAoGCCqGSM49BAMCMBMxETAPBgNVBAMMCEVLVSBSb290
+MCAXDTI2MTIxNzA3MTcyNloYDzIxMjYxMTIzMDcxNzI2WjATMREwDwYDVQQDDAhF
+S1UgUm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIRZyIuoMfRaK5IKsf6O
+epwjmh0Rh5plbiDHH1I624igIFDmoKiB3hCSbFvZc02L88Fg7673Na+0ScJ64nR1
+E96jQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQW
+BBTPnLXxXEwBt1gKHC6NOAwQOSNvczAKBggqhkjOPQQDAgNHADBEAiAjC7QH8g49
+wcmSEdhwDPlT4yTnWpYXzp+7G5KkbA0YnAIgDTCFuHVT+CILt9vyDvFYWwd+VYWr
+Angs+8R3xBgdwRA=
+-----END CERTIFICATE-----";
+const EKU_SERVER_AUTH: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBqDCCAU+gAwIBAgIBAjAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhFS1UgUm9v
+dDAgFw0yNjEyMTcwNzE3MjZaGA8yMTI2MTEyMzA3MTcyNlowFjEUMBIGA1UEAwwL
+ZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgP2F9Eslj+L55
+qU6+pS2KPOQgF8J89NaR6LgPvnmhsMrc6KExPQT9IX4l8+8FtQAY875+g1UxTmiS
+HO5HHyLDo4GOMIGLMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBYGA1Ud
+EQQPMA2CC2V4YW1wbGUuY29tMB8GA1UdIwQYMBaAFM+ctfFcTAG3WAocLo04DBA5
+I29zMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBSoQdMa8grvRO9Z9Y97
+8tq/LgeVmDAKBggqhkjOPQQDAgNHADBEAiBwFHSN8IEPFFbppFAl/JNCWhFxYapa
+UgRnchiScYQmFwIgGhLzB6rKNkoZXH2KpuyQmhf2zkMsfWheYmZfDQeEeWM=
+-----END CERTIFICATE-----";
+const EKU_MALFORMED: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBojCCAUigAwIBAgIBAjAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhFS1UgUm9v
+dDAgFw0yNjEyMTcwNzE3MjZaGA8yMTI2MTEyMzA3MTcyNlowFjEUMBIGA1UEAwwL
+ZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgP2F9Eslj+L55
+qU6+pS2KPOQgF8J89NaR6LgPvnmhsMrc6KExPQT9IX4l8+8FtQAY875+g1UxTmiS
+HO5HHyLDo4GHMIGEMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBYGA1Ud
+EQQPMA2CC2V4YW1wbGUuY29tMB8GA1UdIwQYMBaAFM+ctfFcTAG3WAocLo04DBA5
+I29zMAwGA1UdJQQFMAMCAQEwHQYDVR0OBBYEFKhB0xryCu9E71n1j3vy2r8uB5WY
+MAoGCCqGSM49BAMCA0gAMEUCIGBWqZAOXz6yQzV8PumrYEZEzIJyJKiRf5BbuhaY
+YXnwAiEApAdwadmJvWhpwAwQm0zUQDrzH06mMvs6t0yQoLyBp68=
+-----END CERTIFICATE-----";
+
+/// Any extended key usage is accepted, but an extension that is not a list of OIDs is a
+/// malformed certificate.
+#[test]
+fn extended_key_usage_must_be_a_list_of_oids() {
+    let resolver = X509Resolver::new([der(EKU_ROOT)]).unwrap();
+    let leaf = der(EKU_SERVER_AUTH);
+    let now = X509Certificate::from_der(&leaf).unwrap().not_before() + 1;
+    assert!(resolver.validate(&[leaf], now).is_ok());
+
+    let result = resolver.validate(&[der(EKU_MALFORMED)], now);
+    assert!(
+        matches!(&result, Err(X509Error::PathValidation(source)) if format!("{source:?}") == "BadDer"),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn trust_anchors_are_ca_certificates() {
     let certified = certified();
@@ -1502,6 +1559,31 @@ mod sd_jwt_vc {
             .sign(&header, certified.signer.signer())
             .await
             .unwrap();
+        let result = validator(JwkResolver).validate(&sd_jwt, &options()).await;
+        assert!(
+            matches!(
+                &result,
+                Err(SdJwtValidationError::Validation(
+                    ValidationError::Credential(CredentialError::MissingClaim("iss"))
+                ))
+            ),
+            "{result:?}"
+        );
+
+        // A chain beside it changes nothing when the key is resolved by value: the chain is
+        // what binds, and a resolver that does not validate chains goes on to the `jwk`.
+        let x5c: Vec<String> = certified
+            .chain
+            .iter()
+            .map(|certificate| STANDARD.encode(certificate))
+            .collect();
+        header.additional.insert("x5c".to_owned(), json!(x5c));
+        let sd_jwt = identity_kit::sd_jwt_vc::SdJwtBuilder::new(
+            identity_kit::sd_jwt_vc::SdJwtVcClaims::new(VCT).to_map(),
+        )
+        .sign(&header, certified.signer.signer())
+        .await
+        .unwrap();
         let result = validator(JwkResolver).validate(&sd_jwt, &options()).await;
         assert!(
             matches!(
