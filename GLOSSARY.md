@@ -112,11 +112,11 @@ The entity the claims of a verifiable credential are about; not necessarily the 
 A JWT with selectively disclosable claims, issued with disclosures and presented with the subset the holder chooses (RFC 9901). Compact (`SdJwt`), or in the JWS JSON Serialization with one or several issuer signatures (`SdJwtJson`).
 
 **Counting signature**:
-A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accepts: it must validate. A signature in any other algorithm is ignored, and nothing is concluded from it (ADR 0014).
+A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accepts: it must validate. A signature in any other algorithm is ignored, and nothing is concluded from it. A validator that lists no algorithms accepts every one, and a signature in an algorithm the crate does not know then counts and fails (ADR 0014).
 _Avoid_: Valid signature (a counting signature may fail), required signature
 
 **Required algorithm**:
-An algorithm in which a JWS JSON serialized SD-JWT must have a counting signature for the validator to accept it. The accepted algorithms say which signatures count; the required ones say which must be there (ADR 0014).
+An algorithm in which an SD-JWT, compact or JWS JSON serialized, must have a counting signature for the validator to accept it. The accepted algorithms say which signatures count; the required ones say which must be there (ADR 0014).
 
 **Disclosure**:
 The salted, base64url-encoded claim an SD-JWT conceals by its digest and reveals only when the holder includes it.

@@ -71,6 +71,8 @@ pub(crate) use claims::numeric_date;
 pub use compact::{CertifiedSigner, CompactJws, JwsHeader, Signer, encode_compact};
 pub use ecdsa::{ecdsa_signature_from_der, normalize_ecdsa_signature};
 pub use error::{EcdsaSignatureError, JwkError, JwsError, SignError, VerificationError};
+#[cfg(feature = "sd-jwt")]
+pub(crate) use json::write_header;
 pub use json::{JsonJws, JsonSignature, encode_json};
 #[cfg(feature = "jwe")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jwe")))]

@@ -851,6 +851,81 @@ async fn sign_json_checks_every_header_before_the_first_signature_is_made() {
     claims().sign_json(&[(&unnamed, &first)]).await.unwrap();
 }
 
+/// The headers of `sign_json` name their keys as a validator reads them: a `kid` or `jwk`
+/// under `additional` is the field, a `jwk` is the key whatever else it says, and an `x5c` or
+/// `jku` that makes no key reference names none.
+#[tokio::test]
+async fn sign_json_compares_the_keys_headers_name_as_a_validator_reads_them() {
+    let eddsa_signer = Counting(Ed25519Signer::rfc8037(), AtomicUsize::new(0));
+    let es256_signer = Es256Signer::rfc7515_a3();
+    let sign = |headers: [JwsHeader; 2]| {
+        let (eddsa_signer, es256_signer) = (&eddsa_signer, &es256_signer);
+        async move {
+            SdJwtBuilder::new(json!({"a": 1}).as_object().unwrap().clone())
+                .sign_json(&[(&headers[0], eddsa_signer), (&headers[1], es256_signer)])
+                .await
+        }
+    };
+    let header = |alg: JwsAlgorithm, members: Value| {
+        let mut header = JwsHeader::new(alg);
+        for (name, value) in members.as_object().unwrap() {
+            header.additional.insert(name.clone(), value.clone());
+        }
+        header
+    };
+    let (eddsa, es256) = (JwsAlgorithm::EdDSA, JwsAlgorithm::ES256);
+    let ed25519 = serde_json::to_value(Ed25519Signer::rfc8037().public_jwk()).unwrap();
+    let p256 = serde_json::to_value(es256_signer.public_jwk()).unwrap();
+    let with_kid = |jwk: &Value, kid: &str| {
+        let mut jwk = jwk.clone();
+        jwk["kid"] = json!(kid);
+        jwk
+    };
+
+    // Each names its own key.
+    for headers in [
+        // `kid`s under `additional`.
+        [
+            header(eddsa, json!({"kid": "issuer-key-1"})),
+            header(es256, json!({"kid": "issuer-key-2"})),
+        ],
+        // An `x5c` that is no chain beside a `kid`.
+        [
+            header(eddsa, json!({"kid": "did:example:issuer#1", "x5c": []})),
+            header(es256, json!({"kid": "did:example:issuer#2", "x5c": []})),
+        ],
+        // A `jku` that is no URL beside a `jwk`.
+        [
+            header(eddsa, json!({"jwk": ed25519, "jku": null})),
+            header(es256, json!({"jwk": p256, "jku": null})),
+        ],
+    ] {
+        sign(headers).await.unwrap();
+    }
+    assert_eq!(eddsa_signer.1.swap(0, Ordering::Relaxed), 3);
+
+    // Both name one key.
+    for headers in [
+        // One key, by two JWKs that differ in their own `kid`.
+        [
+            header(eddsa, json!({"jwk": with_kid(&ed25519, "a")})),
+            header(es256, json!({"jwk": with_kid(&ed25519, "b")})),
+        ],
+        // One key under `additional`, beside two `kid`s.
+        [
+            header(eddsa, json!({"jwk": ed25519})).with_kid("issuer-key-1"),
+            header(es256, json!({"jwk": ed25519})).with_kid("issuer-key-2"),
+        ],
+    ] {
+        let error = sign(headers).await.unwrap_err();
+        assert!(
+            matches!(&error, SdJwtError::Format(reason) if reason.contains("name the same key")),
+            "{error:?}"
+        );
+    }
+    assert_eq!(eddsa_signer.1.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn sign_json_refuses_too_many_signers_and_a_disclosure_twice_before_it_signs() {
     let first = Counting(Ed25519Signer::rfc8037(), AtomicUsize::new(0));

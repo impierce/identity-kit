@@ -496,9 +496,12 @@ pub struct SignatureResult {
     /// The `alg` of its protected header as written, whether or not this crate knows the
     /// algorithm.
     pub algorithm: String,
-    /// The `kid` of its protected header, or else of its unprotected one, when there is one.
-    /// For a signature that did not [verify](SignatureOutcome::Verified) this is what the
-    /// token claims and nothing more.
+    /// The `kid` of its protected header, or else of its unprotected one, when there is one:
+    /// the header value as written, which an unprotected header does not sign. It is not the
+    /// reference the key was resolved from, which may be another one of the header (an
+    /// `x5c`, say), and for a signature that did not [verify](SignatureOutcome::Verified) it
+    /// is what the token claims and nothing more. The reference that gave a verified key is
+    /// the one of [`SignatureOutcome::Verified`].
     pub kid: Option<String>,
     /// What validation made of it.
     pub outcome: SignatureOutcome,
@@ -525,9 +528,11 @@ pub enum SignatureOutcome {
     /// The signature is in an accepted algorithm and did not validate, for the reason given.
     /// The credential is refused.
     Failed(Arc<SdJwtValidationError>),
-    /// The signature is in an accepted algorithm and was not looked at further, since an
-    /// earlier one had failed: its key was not resolved and it was not verified. The
-    /// credential is refused for the failure.
+    /// The signature is in an accepted algorithm and was not looked at further, since another
+    /// one had failed: any signature that counts, for a check that needs no key (its headers,
+    /// read before the first key is looked up), or an earlier one, once keys are resolved. Its
+    /// key was not resolved and it was not verified. The credential is refused for the
+    /// failure.
     NotExamined,
 }
 
@@ -1531,8 +1536,17 @@ fn naming_header<C: Member>(
     }
     // A header that makes no key reference fails here too, as resolution would fail on it:
     // before the key of any signature is looked for.
-    KeyReference::header_candidates(&header, credential.issuer())
+    let candidates = KeyReference::header_candidates(&header, credential.issuer())
         .map_err(|error| SdJwtValidationError::from(ValidationError::KeyReference(error)))?;
+    // An `x5c` that is no chain makes no reference, and whatever the header names instead
+    // identifies no issuer without `iss`.
+    if credential.issuer().is_none()
+        && !candidates
+            .iter()
+            .any(|candidate| matches!(candidate, KeyReference::X509Chain(_)))
+    {
+        return Err(ValidationError::from(CredentialError::MissingClaim("iss")).into());
+    }
     Ok(header)
 }
 
@@ -1542,7 +1556,7 @@ fn naming_header<C: Member>(
 /// RFC 7518 §6.3.1 forbids a leading zero octet in `n` or `e`, but a verifier reads a key
 /// with one as the key without it (`Jwk::rsa_public_key`), and so must this comparison: the
 /// thumbprint of the two spellings differs.
-fn same_key(a: &Jwk, b: &Jwk) -> bool {
+pub(super) fn same_key(a: &Jwk, b: &Jwk) -> bool {
     if let (Ok((a_n, a_e)), Ok((b_n, b_e))) = (a.rsa_public_components(), b.rsa_public_components())
     {
         let value = |octets: &[u8]| -> Vec<u8> {

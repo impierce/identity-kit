@@ -221,6 +221,25 @@ fn a_flattened_jws_parses_only_with_a_header_the_general_syntax_holds() {
         "signatures": [{ "protected": protected, "header": nested(125), "signature": "AA" }]
     });
     assert!(serde_json::from_str::<Value>(&general.to_string()).is_err());
+
+    // An unprotected header edited in place is held to the same depth: the header object is
+    // one container more than its deepest parameter.
+    let mut edited = JsonJws::parse(&flattened(&protected, None)).unwrap();
+    edited.set_unprotected(0, "x", nested(123)).unwrap();
+    let general = edited.clone().into_general();
+    assert_eq!(JsonJws::parse(&edited.to_string()).unwrap(), edited);
+    assert_eq!(JsonJws::parse(&general.to_string()).unwrap(), general);
+    assert!(matches!(
+        edited.set_unprotected(0, "y", nested(124)),
+        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason.contains("nests")
+    ));
+    assert_eq!(
+        edited.signatures()[0]
+            .unprotected_header()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["x"]
+    );
 }
 
 #[test]
@@ -826,8 +845,12 @@ async fn encode_json_reads_each_header_back_before_it_signs() {
             with("jwk", serde_json::to_value(&private).unwrap()),
             "private key",
         ),
-        // A registered parameter under `additional` is held to the type of its field.
+        // A registered parameter under `additional` is held to the type of its field, and is
+        // not `null`: `crit` is an array when it is there (RFC 7515 §4.1.11).
         (with("kid", json!(1)), "malformed"),
+        (with("crit", Value::Null), "`crit` is null"),
+        (with("kid", Value::Null), "`kid` is null"),
+        (with("jwk", Value::Null), "`jwk` is null"),
     ] {
         let error = encode_json(b"{}", &[(&eddsa, &first), (&bad, &first)])
             .await

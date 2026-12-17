@@ -314,6 +314,24 @@ fn did_url(url: DidUrl) -> Result<KeyReference, KeyReferenceError> {
     Ok(KeyReference::DidUrl(url))
 }
 
+/// The first certificate of the `x5c` of `header` and the URL of its `jku`, each when it
+/// makes a reference ([`KeyReference::header_candidates`]): an `x5c` that is no chain, or a
+/// `jku` that is no URL, names no key.
+#[cfg(feature = "sd-jwt")]
+pub(crate) fn header_leaf_and_key_set(header: &JwsHeader) -> (Option<Vec<u8>>, Option<Url>) {
+    let leaf = header
+        .additional
+        .get("x5c")
+        .and_then(|x5c| x5c_chain(x5c).ok())
+        .and_then(|chain| chain.into_iter().next());
+    let key_set = header
+        .additional
+        .get("jku")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|jku| parse_url("jku", jku).ok());
+    (leaf, key_set)
+}
+
 /// The certificates of an `x5c` header: an array of standard base64 DER (RFC 7515 §4.1.6).
 fn x5c_chain(x5c: &serde_json::Value) -> Result<Vec<Vec<u8>>, KeyReferenceError> {
     let invalid = |reason: &str| KeyReferenceError::InvalidX5c(reason.to_owned());

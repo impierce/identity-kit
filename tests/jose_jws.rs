@@ -855,6 +855,15 @@ fn bad_headers_are_rejected() {
     assert!(
         matches!(decode(r#"{"alg":"ES256","crit":[]}"#), JwsError::UnsupportedCritical(c) if c.is_empty())
     );
+    // `crit` is an array when it is there (RFC 7515 §4.1.11): `null` is not a header without
+    // it, nor is a `null` `kid`, `typ`, `cty` or `jwk` one without them.
+    for name in ["crit", "kid", "typ", "cty", "jwk"] {
+        let header = format!(r#"{{"alg":"ES256","{name}":null}}"#);
+        assert!(
+            matches!(decode(&header), JwsError::InvalidHeader { reason, source: None } if reason.contains(name)),
+            "{name}"
+        );
+    }
     assert!(matches!(
         decode(r#"{"alg":"ES256","b64":false}"#),
         JwsError::UnencodedPayload

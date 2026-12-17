@@ -6,11 +6,13 @@ use serde_json::{Map, Value};
 
 use super::sd_jwt::check_distinct;
 use super::sd_jwt::{ELLIPSIS_KEY, SD_KEY};
+use super::validation::same_key;
 use super::{ClaimPath, Disclosure, HashAlgorithm, SdJwt, SdJwtError, SdJwtJson};
 use crate::jose::{
-    JsonJws, JwsError, JwsHeader, Signer, base64url, encode_compact, encode_json, nests_deeper_than,
+    JsonJws, JwsError, JwsHeader, Signer, base64url, encode_compact, encode_json,
+    nests_deeper_than, write_header,
 };
-use crate::resolver::KeyReference;
+use crate::resolver::{KeyReference, header_leaf_and_key_set};
 
 /// Turns a claims set into an SD-JWT payload and its disclosures: the claims at the paths
 /// given to [`conceal`](Self::conceal) are replaced by digests, children before parents, so
@@ -200,19 +202,26 @@ impl SdJwtBuilder {
     ///
     /// The headers and the disclosures are checked before the first signer is asked to sign,
     /// so that a call refused for them has used no key, and so that what comes out is an
-    /// SD-JWT a validator of this crate does not refuse for them:
+    /// SD-JWT a validator of this crate does not refuse for them. Each header is checked as
+    /// it is written and a validator reads it back, a `kid` or `jwk` under `additional` as
+    /// the field it is:
     ///
-    /// - every header has the same `typ`, as it is written, or none has one;
+    /// - every header has the same `typ`, or none has one;
     /// - of several signers, each header names its key: a `kid`, or a `jwk`, `x5c` or `jku`
     ///   that a validator reads as a key reference ([`KeyReference::header_candidates`]), and
     ///   no two name the same one: the same `kid`, whatever else the headers carry, the same key
-    ///   by value, the same first certificate, or, without a `kid`, the same `jku`. A second
-    ///   signature with a key adds nothing to the first, and validation refuses it by the same
-    ///   rule. A [`Signer`] does not expose its key, so two headers that name one key
-    ///   differently are not noticed here;
+    ///   by value (whatever else the two `jwk`s say), the same first certificate, or, without a
+    ///   `kid`, the same `jku`. A second signature with a key adds nothing to the first, and
+    ///   validation refuses it by the same rule. A [`Signer`] does not expose its key, so two
+    ///   headers that name one key differently are not noticed here;
     /// - no header has `crit`, `disclosures` or `kb_jwt`;
     /// - no two disclosures are the same, as two equal values concealed with one salt would
     ///   be: a parser refuses a disclosure given twice.
+    ///
+    /// What a `kid` names is the application's to say, so a `kid` is accepted as it is.
+    /// Whether a validator can resolve it is up to that validator's resolvers: the SD-JWT VC
+    /// validator of this crate, for one, identifies the issuer of an SD-JWT without `iss` by
+    /// an `x5c` chain alone, and refuses one whose headers name their keys otherwise.
     ///
     /// A signer that fails may follow signers that have signed; their signatures are dropped
     /// with the error.
@@ -380,26 +389,11 @@ pub struct Encoded {
     pub disclosures: Vec<Disclosure>,
 }
 
-/// What names the key of a header, for [`name_one_key`]: its `kid`, the public part of its
-/// `jwk`, the first certificate of its `x5c` and its `jku`.
-fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
-    [
-        header.kid.clone().map(Value::String),
-        header
-            .jwk
-            .as_ref()
-            .and_then(|jwk| serde_json::to_value(jwk.public()).ok()),
-        header
-            .additional
-            .get("x5c")
-            .map(|x5c| x5c.get(0).unwrap_or(x5c).clone()),
-        header.additional.get("jku").cloned(),
-    ]
-}
-
 /// Whether the headers `a` and `b` of two signatures over one payload name one key: the same
-/// `kid`, the same key by value, the same first certificate, or, without a `kid`, the same
-/// `jku`.
+/// `kid`, the same key by value (whatever else the two `jwk`s say), the same first
+/// certificate, or, without a `kid`, the same `jku`. An `x5c` or a `jku` that makes no key
+/// reference ([`KeyReference::header_candidates`]) names no key here either. The headers are
+/// read as a validator reads them: a `kid` or `jwk` under `additional` is not one.
 ///
 /// A `kid` is the first reference a header makes ([`KeyReference::header_candidates`]), so
 /// one `kid` is one key, whatever else either header carries. The same key by other names
@@ -411,21 +405,25 @@ fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
 ///
 /// [`KeyReference::header_candidates`]: crate::resolver::KeyReference::header_candidates
 pub(super) fn name_one_key(a: &JwsHeader, b: &JwsHeader) -> bool {
-    let (a, b) = (key_names(a), key_names(b));
-    let same = |i: usize| a[i].is_some() && a[i] == b[i];
-    same(0) || same(1) || same(2) || (same(3) && a[0].is_none() && b[0].is_none())
+    fn same<T: PartialEq>(x: Option<&T>, y: Option<&T>) -> bool {
+        x.is_some() && x == y
+    }
+    let ((leaf_a, set_a), (leaf_b, set_b)) =
+        (header_leaf_and_key_set(a), header_leaf_and_key_set(b));
+    same(a.kid.as_ref(), b.kid.as_ref())
+        || matches!((&a.jwk, &b.jwk), (Some(x), Some(y)) if same_key(x, y))
+        || same(leaf_a.as_ref(), leaf_b.as_ref())
+        || (same(set_a.as_ref(), set_b.as_ref()) && a.kid.is_none() && b.kid.is_none())
 }
 
-/// Checks the headers of [`SdJwtBuilder::sign_json`], as it documents.
+/// Checks the headers of [`SdJwtBuilder::sign_json`], as it documents, each as
+/// [`encode_json`](crate::jose::encode_json) writes it and a validator reads it back.
 fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwtError> {
-    let typ = |header: &JwsHeader| {
-        header
-            .typ
-            .clone()
-            .map(Value::String)
-            .or_else(|| header.additional.get("typ").cloned())
-    };
-    for (index, (header, _)) in signers.iter().enumerate() {
+    let headers = signers
+        .iter()
+        .map(|(header, _)| write_header(header).map(|(_, read)| read))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, header) in headers.iter().enumerate() {
         for name in [SdJwtJson::DISCLOSURES, SdJwtJson::KB_JWT] {
             if header.additional.contains_key(name) {
                 return Err(SdJwtError::Format(format!(
@@ -434,12 +432,12 @@ fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwt
                 )));
             }
         }
-        if typ(signers[0].0) != typ(header) {
+        if headers[0].typ != header.typ {
             return Err(SdJwtError::Format(format!(
                 "the headers of signatures 0 and {index} differ in `typ`"
             )));
         }
-        if signers.len() == 1 {
+        if headers.len() == 1 {
             continue;
         }
         if header.kid.is_none() {
@@ -452,9 +450,9 @@ fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwt
                 )));
             }
         }
-        if let Some(first) = signers[..index]
+        if let Some(first) = headers[..index]
             .iter()
-            .position(|(other, _)| name_one_key(other, header))
+            .position(|other| name_one_key(other, header))
         {
             return Err(SdJwtError::Format(format!(
                 "the headers of signatures {first} and {index} name the same key"

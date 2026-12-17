@@ -71,11 +71,15 @@ validator.
    gives the flattened syntax. The builders sign with several signers (`sign_json`), each with
    its own `alg` and `kid`, and check every header before the first signature is made, so that
    they do not write what a validator of this crate refuses: a header without a key, two that
-   name one key, headers that differ in `typ`, `crit`. Two headers name one key when they have
-   the same `kid`, whatever else they carry (a `kid` is the first reference a header makes),
-   the same key by value or the same first certificate, or, without a `kid`, the same `jku`.
-   The validator refuses such headers by the same rule, one function for both, so that the
-   two cannot drift apart.
+   name one key, headers that differ in `typ`, `crit`, each header as it is written and read
+   back. Two headers name one key when they have the same `kid`, whatever else they carry (a
+   `kid` is the first reference a header makes), the same key by value (compared as keys, not
+   as JWKs), or the same first certificate, or, without a `kid`, the same `jku`; an `x5c` or
+   `jku` that makes no key reference names none. The validator refuses such headers by the
+   same rule, one function for both, so that the two cannot drift apart. A `kid` is accepted
+   as the application names it: the builders check that a header names a key, not that a
+   given validator can resolve it, and the SD-JWT VC validator identifies the issuer of an
+   SD-JWT without `iss` by an `x5c` chain alone.
 5. **The key binding JWT covers the first signature.** RFC 9901 §8.1 takes `sd_hash` over a
    compact serialization "built by concatenating the protected header, the payload, and the
    signature", with the disclosures. The flattened syntax has one signature. For the general

@@ -21,6 +21,7 @@ use identity_kit::sd_jwt_vc::{
 };
 use identity_kit::vc::CredentialError;
 use identity_kit::vc::validation::{TimeOptions, ValidationError};
+use serde_json::{Value, json};
 
 use common::fixtures::{issued_at, now};
 use common::{Ed25519Signer, Es256Signer};
@@ -731,6 +732,42 @@ async fn without_an_issuer_every_counting_signature_needs_a_certificate_chain() 
         .validate_json(&sd_jwt, &accepting([ES256]))
         .await
         .unwrap();
+
+    // An `x5c` that is no chain makes no reference, and the `kid` beside it identifies no
+    // issuer: the signature fails before any key is looked up.
+    let mut json: Value = serde_json::from_str(&sd_jwt.to_string()).unwrap();
+    let protected: Value = serde_json::from_slice(&common::decode(
+        json["signatures"][1]["protected"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let mut header = protected.clone();
+    header["x5c"] = json!([]);
+    json["signatures"][1]["protected"] =
+        json!(common::encode(&serde_json::to_vec(&header).unwrap()));
+    let sd_jwt = SdJwtJson::parse(&json.to_string()).unwrap();
+    let counting = SdJwtCredentialValidator::new(
+        ResolvedOnce(X509Resolver::new([root()]).unwrap(), AtomicUsize::new(0)),
+        DefaultVerifier,
+    );
+    let error = counting
+        .validate_json(&sd_jwt, &options())
+        .await
+        .unwrap_err();
+    let SdJwtValidationError::Signatures { results, .. } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(protected["kid"], "did:web:issuer.example#key");
+    assert!(matches!(results[0].outcome, SignatureOutcome::NotExamined));
+    assert!(matches!(
+        &results[1].outcome,
+        SignatureOutcome::Failed(error) if matches!(
+            **error,
+            SdJwtValidationError::Validation(ValidationError::Credential(
+                CredentialError::MissingClaim("iss")
+            ))
+        )
+    ));
+    assert_eq!(counting.resolver().1.load(Ordering::SeqCst), 0);
 }
 
 #[test]
