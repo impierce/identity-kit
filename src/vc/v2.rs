@@ -692,6 +692,17 @@ impl EnvelopedVc {
         })
     }
 
+    /// The issuer-signed JWT of the SD-JWT the envelope holds, as it is: the text before its
+    /// first `~`, the disclosures not parsed. `None` when the envelope holds no SD-JWT.
+    #[cfg(feature = "sd-jwt")]
+    pub(crate) fn sd_jwt_issuer_signed_jwt(&self) -> Option<&str> {
+        let (media_type, base64, data) = parse_data_url(self.id.as_str())?;
+        if media_type != Self::SD_JWT_MEDIA_TYPE || base64 {
+            return None;
+        }
+        Some(data.split_once('~').map_or(data, |(jwt, _)| jwt))
+    }
+
     /// Whether the envelope holds a credential secured with SD-JWT: its media type is
     /// `application/vc+sd-jwt`.
     pub fn is_sd_jwt(&self) -> bool {

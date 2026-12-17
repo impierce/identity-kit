@@ -13,7 +13,13 @@
 //!    to 5, SD-JWT VC §2.2) or as an [`SdJwtCredentialV2`] (`typ` `vc+sd-jwt` when present,
 //!    or one of `options.additional_typ`; disclosures; the payload as a
 //!    [`CredentialV2`](crate::vc::CredentialV2) with its registered claims agreeing with it).
-//! 2. The header of the issuer-signed JWT names its key ([`KeyReference::candidates`], with
+//! 2. The issuer-signed JWT is signed in an accepted algorithm
+//!    ([`SdJwtValidationOptions::accepted_algorithms`]: every algorithm unless the options
+//!    list some). This is decided before step 1 for an SD-JWT that is yet to be parsed
+//!    ([`validate`](SdJwtCredentialValidator::validate),
+//!    [`validate_v2`](SdJwtCredentialValidator::validate_v2)): for one in another algorithm
+//!    the `typ`, the disclosures and the claims of the payload are not read, no key is looked up and nothing
+//!    is verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key ([`KeyReference::candidates`], with
 //!    the issuer, `iss` or the credential's `issuer`, as `iss`): a `kid` that is a DID URL of
 //!    the form `did:…#fragment` (a path or DID parameters such as `versionId` are refused, as
 //!    in the JWT validators, ADR 0004), a `#fragment` relative to a DID issuer, an `x5c`
@@ -29,7 +35,8 @@
 //!    `validUntil` of a VCDM 2.0 credential.
 //! 4. When key binding is required (RFC 9901 §7.3), as the [`KeyBindingPolicy`] decides from
 //!    the options and the credential's `cnf`: the SD-JWT+KB carries a key binding JWT with
-//!    `typ: kb+jwt`, signed by the holder's key, for the expected audience and nonce, issued
+//!    `typ: kb+jwt`, signed in an algorithm [`KeyBindingOptions::accepted_algorithms`] accepts
+//!    (a list of its own, checked before the holder's key is looked up) by the holder's key, for the expected audience and nonce, issued
 //!    within the window, with an `sd_hash` over the presented SD-JWT. The holder's key is
 //!    `cnf.jwk`, used as it is since the issuer signed it, or else the key `cnf.kid` names, an
 //!    absolute DID URL resolved for [`KeyRole::Subject`] (`authentication`); see
@@ -50,10 +57,11 @@ use super::{
     Confirmation, SdJwt, SdJwtCredentialV2, SdJwtCredentialV2Error, SdJwtVc, SdJwtVcError,
 };
 use crate::did::Uri;
-use crate::jose::{DefaultVerifier, Jwk, JwsVerifier};
+use crate::jose::{AcceptedAlgorithms, DefaultVerifier, Jwk, JwsAlgorithm, JwsVerifier};
 use crate::resolver::{KeyReference, KeyReferenceError, KeyResolver, KeyRole, resolve_jws_key};
 use crate::vc::validation::{
-    CredentialStatus, StatusCheck, StatusPolicy, TimeOptions, ValidationError, check_statuses,
+    CredentialStatus, StatusCheck, StatusPolicy, TimeOptions, ValidationError, check_algorithm,
+    check_statuses,
 };
 use crate::vc::{CredentialError, JwtClaims};
 
@@ -79,6 +87,17 @@ pub struct KeyBindingOptions {
     pub time: TimeOptions,
     /// How old it may be, if bounded.
     pub max_age: Option<Duration>,
+    /// The algorithms the key binding JWT may be signed in, by the holder; every algorithm by
+    /// default. One signed in another fails with
+    /// [`SdJwtValidationError::DisallowedKeyBindingAlgorithm`]: the holder's key is not
+    /// resolved and the signature not verified.
+    ///
+    /// The list governs the key binding JWT alone. It is apart from
+    /// [`SdJwtValidationOptions::accepted_algorithms`] because the two signatures are made by
+    /// different parties with different keys: the issuer signs the issuer-signed JWT, the
+    /// holder the key binding JWT. OpenID4VP lets a verifier announce them apart too, as
+    /// `sd-jwt_alg_values` and `kb-jwt_alg_values`.
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl KeyBindingOptions {
@@ -90,6 +109,7 @@ impl KeyBindingOptions {
             nonce: nonce.into(),
             time: TimeOptions::default(),
             max_age: None,
+            accepted_algorithms: AcceptedAlgorithms::any(),
         }
     }
 
@@ -104,6 +124,18 @@ impl KeyBindingOptions {
     #[must_use]
     pub fn with_max_age(mut self, max_age: Duration) -> Self {
         self.max_age = Some(max_age);
+        self
+    }
+
+    /// These options accepting a key binding JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the key binding JWT
+    /// alone; the issuer-signed JWT has
+    /// [`SdJwtValidationOptions::with_accepted_algorithms`].
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
         self
     }
 }
@@ -150,6 +182,15 @@ pub struct SdJwtValidationOptions {
     /// default. A token without `typ` is always accepted there. An SD-JWT VC's `typ` is fixed
     /// by its specification and not affected.
     pub additional_typ: BTreeSet<String>,
+    /// The algorithms the issuer-signed JWT may be signed in, by the issuer; every algorithm
+    /// by default. One signed in another fails with [`ValidationError::DisallowedAlgorithm`]:
+    /// the issuer's key is not resolved and the signature not verified.
+    ///
+    /// The list governs the issuer-signed JWT alone. The key binding JWT, which the holder
+    /// signs, has a list of its own, [`KeyBindingOptions::accepted_algorithms`]; the token a
+    /// status check fetches is signed by its own party and held to the list of that check
+    /// (for a Token Status List, `StatusListCheck::with_accepted_algorithms`).
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl SdJwtValidationOptions {
@@ -202,6 +243,18 @@ impl SdJwtValidationOptions {
         self.additional_typ.insert(typ.into());
         self
     }
+
+    /// These options accepting an issuer-signed JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the issuer-signed JWT
+    /// alone: the key binding JWT has [`KeyBindingOptions::with_accepted_algorithms`], a
+    /// status list token the list of its status check.
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
 }
 
 /// Why an SD-JWT credential did not validate.
@@ -221,6 +274,12 @@ pub enum SdJwtValidationError {
     /// issuer binding, time, audience, nonce, status.
     #[error(transparent)]
     Validation(#[from] ValidationError),
+    /// The key binding JWT is signed in an algorithm
+    /// [`KeyBindingOptions::accepted_algorithms`] does not list. The holder's key was not
+    /// resolved and the signature not verified. The algorithm is one this crate knows: an
+    /// SD-JWT whose key binding JWT names another does not parse.
+    #[error("key binding JWT algorithm `{0}` is not accepted")]
+    DisallowedKeyBindingAlgorithm(JwsAlgorithm),
     /// Key binding is required and the SD-JWT carries no key binding JWT.
     #[error("key binding is required, but the SD-JWT has no key binding JWT")]
     KeyBindingRequired,
@@ -341,6 +400,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         sd_jwt: &SdJwt,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtVc, SdJwtValidationError> {
+        check_issuer_signed_algorithm(sd_jwt, options)?;
         let credential = SdJwtVc::from_sd_jwt(sd_jwt.clone())?;
         self.validate_credential(credential, options).await
     }
@@ -355,6 +415,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         credential: SdJwtVc,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtVc, SdJwtValidationError> {
+        check_algorithm(credential.header().alg, &options.accepted_algorithms)?;
         if options.reject_legacy_typ && credential.has_legacy_typ() {
             return Err(SdJwtValidationError::LegacyTyp);
         }
@@ -412,6 +473,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         sd_jwt: &SdJwt,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtCredentialV2, SdJwtValidationError> {
+        check_issuer_signed_algorithm(sd_jwt, options)?;
         let credential =
             SdJwtCredentialV2::from_sd_jwt_with(sd_jwt.clone(), &options.additional_typ)?;
         self.validate_credential_v2(credential, options).await
@@ -455,6 +517,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         credential: SdJwtCredentialV2,
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtCredentialV2, SdJwtValidationError> {
+        check_algorithm(credential.header().alg, &options.accepted_algorithms)?;
         let vc = credential.credential();
         let issuer = vc.issuer.id().as_str();
         // One validation time for the key and the claims.
@@ -497,18 +560,13 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         Ok((reference, key))
     }
 
-    /// The holder's key `cnf` names: `cnf.jwk` as it is, since the issuer signed it, or the
-    /// key a `cnf.kid` resolves to for [`KeyRole::Subject`].
+    /// The holder's key `reference`, read from `cnf`, names: `cnf.jwk` as it is, since the
+    /// issuer signed it, or the key a `cnf.kid` resolves to for [`KeyRole::Subject`].
     async fn holder_key(
         &self,
-        cnf: Option<&Confirmation>,
+        reference: KeyReference,
         time: TimeOptions,
     ) -> Result<(KeyReference, Jwk), SdJwtValidationError> {
-        let cnf = cnf.ok_or(SdJwtValidationError::NoHolderKey(
-            KeyReferenceError::Missing,
-        ))?;
-        let reference =
-            KeyReference::from_confirmation(cnf).map_err(SdJwtValidationError::NoHolderKey)?;
         let key = match &reference {
             KeyReference::Jwk(jwk) => jwk.public(),
             reference => self
@@ -560,10 +618,22 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         let kb_jwt = sd_jwt
             .key_binding_jwt()
             .ok_or(SdJwtValidationError::KeyBindingRequired)?;
+        // Where the holder's key is named comes first, as it needs nothing of the key binding
+        // JWT; the key is resolved once the JWT's algorithm is known to be accepted.
+        let cnf = cnf.ok_or(SdJwtValidationError::NoHolderKey(
+            KeyReferenceError::Missing,
+        ))?;
+        let reference =
+            KeyReference::from_confirmation(cnf).map_err(SdJwtValidationError::NoHolderKey)?;
+        let jws = kb_jwt.decode().map_err(ValidationError::from)?;
+        if !required.accepted_algorithms.accepts(jws.alg()) {
+            return Err(SdJwtValidationError::DisallowedKeyBindingAlgorithm(
+                jws.alg(),
+            ));
+        }
         // One validation time for the holder's key and the key binding JWT.
         let time = required.time.pinned();
-        let holder_key = self.holder_key(cnf, time).await?;
-        let jws = kb_jwt.decode().map_err(ValidationError::from)?;
+        let holder_key = self.holder_key(reference, time).await?;
         match jws.header().typ.as_deref() {
             Some(super::KB_JWT_TYP) => {}
             found => {
@@ -638,6 +708,19 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         time: TimeOptions,
     ) -> Result<(), SdJwtValidationError> {
         Ok(check_statuses(self.status.as_deref(), statuses, policy, time).await?)
+    }
+}
+
+/// Holds the algorithm of the issuer-signed JWT of `sd_jwt` to the list of `options`, on its
+/// header alone: before the `typ` is looked at and the disclosures are processed.
+pub(crate) fn check_issuer_signed_algorithm(
+    sd_jwt: &SdJwt,
+    options: &SdJwtValidationOptions,
+) -> Result<(), ValidationError> {
+    // A header that does not decode is reported by the parsing that follows.
+    match sd_jwt.jwt().decode() {
+        Ok(jws) => check_algorithm(jws.alg(), &options.accepted_algorithms),
+        Err(_) => Ok(()),
     }
 }
 

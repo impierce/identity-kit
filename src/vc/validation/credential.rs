@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use super::{
     CredentialStatus, CredentialValidationOptions, KeyReference, KeyResolver, KeyRole, StatusCheck,
-    StatusPolicy, TimeOptions, ValidationError, check_statuses, status_claim, status_claim_entry,
+    StatusPolicy, TimeOptions, ValidationError, check_algorithm, check_statuses, status_claim,
+    status_claim_entry,
 };
 
 /// A validated or decoded VCDM 1.1 credential JWT: its header, its claims (custom ones
@@ -165,6 +166,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtCredentialValidator<R, V> {
         options: &CredentialValidationOptions,
     ) -> Result<DecodedCredential, ValidationError> {
         let jws = jwt.decode()?;
+        check_algorithm(jws.alg(), &options.accepted_algorithms)?;
         let decoded = decode(&jws, &options.additional_typ)?;
         // One validation time for the key, the claims and the status.
         let time = options.time.pinned();
@@ -206,6 +208,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtCredentialValidator<R, V> {
         options: &CredentialValidationOptions,
     ) -> Result<DecodedCredentialV2, ValidationError> {
         let jws = jwt.decode()?;
+        check_algorithm(jws.alg(), &options.accepted_algorithms)?;
         let decoded = decode_v2(&jws, &options.additional_typ)?;
         // One validation time for the key, the claims and the status.
         let time = options.time.pinned();
