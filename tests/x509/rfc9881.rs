@@ -282,10 +282,16 @@ fn name(common_name: &str) -> Vec<u8> {
 
 /// An extension, critical or not, with the DER `value`.
 fn extension(dotted: &str, critical: bool, value: &[u8]) -> Vec<u8> {
-    let critical = if critical {
-        vec![0x01, 0x01, 0xff]
-    } else {
-        Vec::new()
+    extension_written(dotted, critical, false, value)
+}
+
+/// An extension, critical or not, with the DER `value`; a non-critical one with an explicit
+/// `critical FALSE` when `explicit`, which DER leaves out as the default (X.690 §11.5).
+fn extension_written(dotted: &str, critical: bool, explicit: bool, value: &[u8]) -> Vec<u8> {
+    let critical = match (critical, explicit) {
+        (true, _) => vec![0x01, 0x01, 0xff],
+        (false, true) => vec![0x01, 0x01, 0x00],
+        (false, false) => Vec::new(),
     };
     sequence(&[&oid(dotted), &critical, &tlv(0x04, value)])
 }
@@ -318,6 +324,7 @@ impl Issuer {
             ca: true,
             key_usage: vec![(true, named_bits(&[KEY_CERT_SIGN, CRL_SIGN]))],
             dns_name: None,
+            explicit_non_critical: false,
         }
     }
 }
@@ -332,6 +339,8 @@ struct Subject {
     /// critical, and its value.
     key_usage: Vec<(bool, Vec<u8>)>,
     dns_name: Option<&'static str>,
+    /// Whether a non-critical extension says so with an explicit `critical FALSE`.
+    explicit_non_critical: bool,
 }
 
 impl Subject {
@@ -343,7 +352,15 @@ impl Subject {
             ca: false,
             key_usage: vec![(true, named_bits(&[DIGITAL_SIGNATURE]))],
             dns_name: Some("example.com"),
+            explicit_non_critical: false,
         }
+    }
+
+    /// With an explicit `critical FALSE` in each non-critical extension: BER, not DER, which
+    /// `x509-cert` and `rustls-webpki` read all the same.
+    fn with_explicit_non_critical(mut self) -> Self {
+        self.explicit_non_critical = true;
+        self
     }
 
     /// With a critical `keyUsage` extension asserting `bits`, or with none.
@@ -391,7 +408,12 @@ impl Subject {
         }
         if let Some(dns_name) = self.dns_name {
             let names = sequence(&[&tlv(0x82, dns_name.as_bytes())]);
-            extensions.push(extension("2.5.29.17", false, &names));
+            extensions.push(extension_written(
+                "2.5.29.17",
+                false,
+                self.explicit_non_critical,
+                &names,
+            ));
         }
         let extensions = if extensions.is_empty() {
             Vec::new()
@@ -525,6 +547,25 @@ fn unfit_for(key: Key, bits: &[u8]) -> bool {
     cfg!(feature = "ml-dsa")
         && key.is_ml_dsa()
         && bits.iter().any(|bit| NOT_FOR_ML_DSA.contains(bit))
+}
+
+/// A leaf that signs itself is self-signed however its `TBSCertificate` is written: its
+/// signature is verified over the octets the certificate carries, as path validation verifies
+/// one. Written with an explicit `critical FALSE`, the `TBSCertificate` reads, but DER would
+/// write it without, so a signature checked over the re-encoding would not verify.
+#[test]
+fn a_self_signed_leaf_is_found_in_the_octets_it_carries() {
+    let own = Issuer::named("example.com", Key::P256);
+    let leaf = Subject::leaf(Key::P256)
+        .with_explicit_non_critical()
+        .issued_by(&own);
+    let certificate = X509Certificate::from_der(&leaf).unwrap();
+    assert!(certificate.is_self_issued() && certificate.is_self_signed());
+    // Under a CA of its own name and key, a path would validate; the rule refuses it first.
+    assert!(matches!(
+        validate(&own.root(), &[leaf]),
+        Err(X509Error::SelfSigned)
+    ));
 }
 
 /// Each of the 512 key usages on a leaf, critical or not: the key signs a token when the
@@ -871,6 +912,8 @@ fn rfc9881_example_certificates_read_as_ca_certificates() {
         let certificate = X509Certificate::from_der(&der(pem)).unwrap();
         assert_eq!(certificate.subject(), "CN=LAMPS WG,O=IETF");
         assert!(certificate.is_ca() && certificate.is_self_issued());
+        // Signed with ML-DSA by its own key, which only the `ml-dsa` feature verifies.
+        assert_eq!(certificate.is_self_signed(), cfg!(feature = "ml-dsa"));
         // 2020-02-03T04:32:10Z to 2040-01-29T04:32:10Z.
         assert_eq!(certificate.not_before(), 1_580_704_330);
         assert_eq!(certificate.not_after(), 2_211_424_330);

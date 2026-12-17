@@ -55,7 +55,10 @@ anchor merely because it is included there)". It adds three things that shape th
    caller; the resolver adds:
    - HAIP's rule that the first certificate is not self-signed. It holds for every chain, not
      as an option: X.509 is here for HAIP, and relaxing a rule later is compatible where
-     tightening one is not.
+     tightening one is not. Self-signed is meant as RFC 5280 §3.2 has it: self-issued (the
+     subject is the issuer) and the signature verifies with the certificate's own key. A CA
+     may name the certificates it issues after itself; such a leaf goes on to path building
+     like any other.
    - every certificate of the chain parses, where `rustls-webpki` skips an intermediate it
      cannot read;
    - a trust anchor is a CA certificate (`basicConstraints` with `cA`, and `keyCertSign` when
