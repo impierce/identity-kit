@@ -173,6 +173,7 @@ impl Jwk {
 }
 pub enum JwsAlgorithm { EdDSA, ES256, ES256K, ES384, RS256, PS256, MlDsa44, MlDsa65, MlDsa87 }  // From/TryFrom jsonwebtoken::Algorithm
 impl JwsAlgorithm { pub const fn jwk_type(self) -> (&'static str, Option<&'static str>); }  // the one alg → `kty`/`crv` mapping
+pub struct AcceptedAlgorithms(..);  // any() (the default) | only(algs), empty accepts none; From<[JwsAlgorithm; N]>, <&[JwsAlgorithm]>, <Vec<JwsAlgorithm>>, none for Option; accepts(alg): what a validator asks once it has decoded a header, before it reads the payload or resolves a key
 pub trait JwsVerifier: Send + Sync {
     fn verify(&self, alg: JwsAlgorithm, signing_input: &[u8], signature: &[u8], key: &Jwk) -> Result<(), VerificationError>;
 }
@@ -398,6 +399,19 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   over `JwsVerifier` + `resolver::KeyResolver` (the key the token's `KeyReference` names, under
   `assertionMethod` or `authentication`), `TimeOptions` (explicit `now`, leeway), issuer and
   holder binding to the party the `KeyReference` names, audience and nonce, accepted `typ` beyond the profile's,
+  `jose::AcceptedAlgorithms` per signing party, each list governing the signature of that party
+  alone: the credential's issuer (`CredentialValidationOptions`, in `sd_jwt_vc` the issuer-signed
+  JWT, `SdJwtValidationOptions`), the presentation's holder (`PresentationValidationOptions`, in
+  `linked_vp` `LinkedVpValidationOptions`), the holder's key binding JWT (`KeyBindingOptions`) and
+  the Status Issuer's status list token (`StatusListCheck::with_accepted_algorithms`, which no
+  list of the credential options reaches);
+  `with_accepted_algorithms_for_presentation_and_credentials` sets one list on a presentation,
+  its credentials and their key binding JWTs. A token in another algorithm is refused once its
+  header is decoded: its claims are not read (for a status list token, the list is not
+  decompressed), no key is resolved for it and nothing is verified. A linked presentation and
+  a domain linkage credential are first checked for their DID and origin, so one of another
+  party is reported as such whatever its algorithm. The list governs the `alg` of the
+  JWS; the algorithms the certificates of an `x5c` chain are signed in are the `X509Resolver`'s,
   `SubjectHolderRelationship`, `FailFast`, one format-agnostic `StatusCheck` trait over
   `CredentialStatus::Vcdm` (and `CredentialStatus::StatusClaim` with `status-list`, for the
   `status` claim of SD-JWT and JWT credentials alike, Token Status List §6.1) with a `StatusPolicy`,

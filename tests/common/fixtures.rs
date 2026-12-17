@@ -1,6 +1,8 @@
 //! The parties, resolvers and instants the credential tests share: an issuer of the RFC 8037
 //! key behind `did:key` and a holder of the RFC 7515 A.3 key behind `did:jwk`.
 
+use std::sync::{Arc, Mutex};
+
 use identity_kit::did::{Did, DidUrl};
 use identity_kit::jose::Jwk;
 #[cfg(feature = "did-jwk")]
@@ -81,6 +83,58 @@ impl<R: KeyResolver> KeyResolver for RefusingRole<R> {
             }));
         }
         self.inner.resolve_key(key, role).await
+    }
+}
+
+/// A key resolver that asks `inner` and records the role of every key it is asked for, so that
+/// a test can tell a token was refused without its key being looked for.
+pub(crate) struct RecordingRoles<R> {
+    inner: R,
+    asked: Arc<Mutex<Vec<KeyRole>>>,
+}
+
+/// The roles a [`RecordingRoles`] was asked for keys in, readable after the resolver has moved
+/// into a validator.
+#[derive(Clone, Default)]
+pub(crate) struct AskedRoles(Arc<Mutex<Vec<KeyRole>>>);
+
+impl AskedRoles {
+    /// The roles asked for so far, in order, forgotten after.
+    pub(crate) fn take(&self) -> Vec<KeyRole> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl<R> RecordingRoles<R> {
+    pub(crate) fn new(inner: R) -> (Self, AskedRoles) {
+        let asked = AskedRoles::default();
+        let resolver = Self {
+            inner,
+            asked: Arc::clone(&asked.0),
+        };
+        (resolver, asked)
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: KeyResolver> KeyResolver for RecordingRoles<R> {
+    async fn resolve_key(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.asked.lock().unwrap().push(role);
+        self.inner.resolve_key(key, role).await
+    }
+
+    async fn resolve_key_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.asked.lock().unwrap().push(role);
+        self.inner.resolve_key_at(key, role, now).await
     }
 }
 

@@ -975,8 +975,12 @@ impl<R: KeyResolver, V: JwsVerifier> DomainLinkageValidator<R, V> {
     ///
     /// # Errors
     ///
-    /// The first [`DomainLinkageError`] found: the format checks first, then the signature,
-    /// issuer binding and validity period of [`JwtCredentialValidator::validate`].
+    /// The first [`DomainLinkageError`] found: the format checks first, which read the payload
+    /// and resolve no key, then the accepted algorithms of `options`
+    /// ([`ValidationError::DisallowedAlgorithm`]: no key is resolved and no signature
+    /// verified), then the signature, issuer binding and validity period of
+    /// [`JwtCredentialValidator::validate`]. A credential for another origin in a refused
+    /// algorithm is so reported as for another origin.
     pub async fn validate_credential(
         &self,
         jwt: &Jwt,

@@ -21,7 +21,7 @@ use super::credential::{NO_TYP, check_controller, check_typ, decode, decode_v2, 
 use super::{
     DecodedCredentialV2, FailFast, JwtCredentialValidator, KeyResolver, KeyRole,
     PresentationValidationError, PresentationValidationOptions, StatusCheck,
-    SubjectHolderRelationship, ValidationError,
+    SubjectHolderRelationship, ValidationError, check_algorithm,
 };
 
 /// A validated or decoded VCDM 1.1 presentation JWT: its header, its claims (custom ones
@@ -292,6 +292,14 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
     /// proves holder control). An envelope
     /// of another media type (a COSE credential) fails for that credential alone.
     ///
+    /// Three lists of accepted algorithms apply, each to the signature of one party:
+    /// `options.accepted_algorithms` to the presentation JWT, which the holder signs;
+    /// `options.credentials.accepted_algorithms` to every credential, of either media type,
+    /// which its issuer signs; and the list of `options.key_binding` to the key binding JWT of
+    /// a credential secured with SD-JWT. None of them stands in for another;
+    /// [`PresentationValidationOptions::with_accepted_algorithms_for_presentation_and_credentials`]
+    /// sets one list on all three.
+    ///
     /// # Errors
     ///
     /// As [`validate`](Self::validate).
@@ -342,6 +350,11 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
     ) -> Result<PresentedCredentialV2, ValidationError> {
         #[cfg(feature = "sd-jwt")]
         if enveloped.is_sd_jwt() {
+            // On the issuer-signed JWT alone, before the disclosures are parsed; one that does
+            // not decode is reported by the parsing that follows.
+            if let Some(Ok(jws)) = enveloped.sd_jwt_issuer_signed_jwt().map(CompactJws::decode) {
+                check_algorithm(jws.alg(), &options.credentials.accepted_algorithms)?;
+            }
             let sd_jwt = enveloped.to_sd_jwt()?;
             let credential =
                 SdJwtCredentialV2::from_sd_jwt_with(sd_jwt, &options.credentials.additional_typ)
@@ -353,6 +366,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
                 time,
                 key_binding: options.key_binding.clone(),
                 key_binding_policy: options.key_binding_policy,
+                accepted_algorithms: options.credentials.accepted_algorithms.clone(),
                 ..SdJwtValidationOptions::default()
             };
             let validated = SdJwtCredentialValidator::new(
@@ -404,6 +418,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
         options: &PresentationValidationOptions,
     ) -> Result<(DecodedPresentation, Vec<Result<Jwt, ValidationError>>), ValidationError> {
         let jws = jwt.decode()?;
+        check_algorithm(jws.alg(), &options.accepted_algorithms)?;
         check_typ(jws.header(), "JWT", &options.additional_typ)?;
         let claims = plain_claims(&jws)?;
         let (presentation, entries) = presentation_entries(&claims)?;
@@ -425,6 +440,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
         options: &PresentationValidationOptions,
     ) -> Result<DecodedPresentationV2, ValidationError> {
         let jws = jwt.decode()?;
+        check_algorithm(jws.alg(), &options.accepted_algorithms)?;
         let (claims, presentation) = decode_payload_v2(&jws, &options.additional_typ)?;
         self.check_holder_and_claims(
             &jws,

@@ -9,7 +9,8 @@
 //!   conversion to and from a Multikey string ([`Jwk::from_multikey`], [`Jwk::to_multikey`]). An
 //!   `AKP` key (RFC 9964) holds an ML-DSA key, its parameter set named by `alg`.
 //! - [`JwsAlgorithm`] names the asymmetric algorithms this crate speaks and converts to and from
-//!   [`jsonwebtoken::Algorithm`].
+//!   [`jsonwebtoken::Algorithm`]. [`AcceptedAlgorithms`] is the list of them a validator accepts
+//!   a signature in.
 //! - [`JwsVerifier`] verifies a signature over a signing input; [`DefaultVerifier`] does so with
 //!   RustCrypto. ECDSA signatures are the raw `r || s` form JWS uses, never DER. An ES256
 //!   signature verifies with `s` and `n - s` alike, so identify a token by its claims, not its
@@ -56,7 +57,7 @@ mod one_or_many;
 mod pkcs1;
 mod verifier;
 
-pub use algorithm::{JwsAlgorithm, UnknownAlgorithm};
+pub use algorithm::{AcceptedAlgorithms, JwsAlgorithm, UnknownAlgorithm};
 pub use claims::JwtClaims;
 #[cfg(feature = "status-list")]
 pub(crate) use claims::numeric_date;
