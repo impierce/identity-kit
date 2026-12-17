@@ -402,8 +402,8 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   pins end-entity certificates it trusts for themselves (ADR 0015): a chain whose leaf is a
   pinned certificate, octet for octet, validates without a path to a trust anchor and
   although it is self-signed, still within its validity period; a pin is refused when it is a
-  CA certificate, when its `keyUsage` does not allow signing a token, or when its key is not
-  one a token is verified with. HAIP forbids a self-signed signing certificate, so a HAIP
+  CA certificate, when its `keyUsage` does not allow signing a token, or when its key is of a
+  kind no token is verified with or does not decode. HAIP forbids a self-signed signing certificate, so a HAIP
   deployment pins none. A pin applies to every token its resolver validates; an
   `IssuerPolicy` entry with a resolver of its own holds it to one Issuer.
 - Plain JWTs: `JwtValidator` validates a JWT that is not a credential (an OAuth 2.0 access

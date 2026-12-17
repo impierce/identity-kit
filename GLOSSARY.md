@@ -82,7 +82,7 @@ A CA certificate the verifier trusts, under which an `x5c` certificate chain val
 _Avoid_: Root (an anchor may be an intermediate CA), pin (see below)
 
 **Pinned certificate**:
-An end-entity certificate the verifier trusts for itself (`X509Resolver::with_pinned`): an `x5c` chain whose first certificate it is, octet for octet, validates without a path to a trust anchor, and although it is self-signed.
+An end-entity certificate the verifier trusts for itself: an `x5c` chain whose first certificate it is, octet for octet, validates without a path to a trust anchor, and although it is self-signed.
 _Avoid_: Pinned CA or pinned intermediate (that is a trust anchor), `x509_hash` (the Verifier's claim about its certificate, not the verifier's trust in it)
 
 **Accepted algorithms**:

@@ -47,9 +47,12 @@ usage and the validity period, and hand the key to the validator (#197).
 2. **A pin is the certificate, not its hash.** A certificate is checked when it is pinned,
    as a trust anchor is: one that does not parse, a CA certificate (whose key issues
    certificates, and which is a trust anchor if anything), one whose `keyUsage` does not
-   allow signing a token, or one whose key no token is verified with is refused, and with it
-   the whole call (`PinnedCa`, `PinnedKeyUsage`, `PinnedKey`). A hash can only be checked
-   once a token arrives. Comparing octets is as strong as comparing SHA-256 hashes, and an
+   allow signing a token, or one whose key is of a kind no token is verified with, or does
+   not decode as the key of a chain's first certificate does, is refused, and with it the
+   whole call (`PinnedCa`, `PinnedKeyUsage`, `PinnedKey`). Decoding a P-256 key checks that
+   its point lies on the curve; a P-384 point is checked for its form only, as in a chain,
+   since the crate has no P-384 arithmetic, and one off the curve verifies no signature. A
+   hash can only be checked once a token arrives. Comparing octets is as strong as comparing SHA-256 hashes, and an
    application that holds a hash compares it with `X509Certificate::sha256_thumbprint`. The
    hash of an `x509_hash` client identifier is the Verifier's claim about its own
    certificate, not a reason to trust it: what to pin comes from the application's own list.

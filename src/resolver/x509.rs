@@ -268,16 +268,19 @@ impl X509Resolver {
     /// Each must be a certificate whose key signs tokens: not a CA certificate (one whose
     /// `basicConstraints` say `cA`, which is a trust anchor if anything), with a `keyUsage`,
     /// if it has one, that allows signing a token, and with a key of a kind the type
-    /// documentation lists. One that is refused refuses them all. The validity period is
-    /// checked at the validation time, not here.
+    /// documentation lists that decodes as the key of a chain's first certificate does. An
+    /// elliptic curve point is not checked to lie on its curve beyond what that decoding does,
+    /// which for P-384 is its form only: a point off the curve verifies no signature. One
+    /// that is refused refuses them all. The validity period is checked at the validation
+    /// time, not here.
     ///
     /// # Errors
     ///
     /// [`X509Error::InvalidCertificate`] when one is not a certificate,
     /// [`X509Error::PinnedCa`] when it is a CA certificate, [`X509Error::PinnedKeyUsage`] when
     /// its key usage does not allow signing a token, and [`X509Error::PinnedKey`] when its key
-    /// is not one a token is verified with. The index is that among the certificates of this
-    /// call.
+    /// is of a kind the type documentation does not list, or does not decode. The index is
+    /// that among the certificates of this call.
     pub fn with_pinned<I, C>(mut self, pinned: I) -> Result<Self, X509Error>
     where
         I: IntoIterator<Item = C>,
@@ -1297,10 +1300,12 @@ pub enum X509Error {
         /// The index of the certificate among those given.
         index: usize,
     },
-    /// A pinned certificate's key is not one a token is verified with: the source is the
-    /// [`UnsupportedKey`](Self::UnsupportedKey) or [`InvalidKey`](Self::InvalidKey) the
-    /// first certificate of a chain would have.
-    #[error("pinned certificate {index} has a key no token is verified with: {source}")]
+    /// A pinned certificate's key is of a kind no JWS algorithm of this crate uses, or does
+    /// not decode: the source is the [`UnsupportedKey`](Self::UnsupportedKey) or
+    /// [`InvalidKey`](Self::InvalidKey) the first certificate of a chain would have.
+    #[error(
+        "pinned certificate {index} has a key that is unsupported or does not decode: {source}"
+    )]
     PinnedKey {
         /// The index of the certificate among those given.
         index: usize,
