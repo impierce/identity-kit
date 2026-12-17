@@ -163,6 +163,8 @@ jobs:
       - run: cargo test --no-default-features --features x509 --locked --test x509
       # JWE in the lower layer alone: encrypted responses without the credential modules.
       - run: cargo test --no-default-features --features jwe --locked --test jwe
+      # Key stores without `ml-dsa`: an `AKP` key is refused, to generate and to import.
+      - run: cargo test --no-default-features --features in-memory,software,test-vectors --locked --test keys
 
   # The crate packages and builds from the package, with no git or path dependencies.
   publish:
