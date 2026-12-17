@@ -8,7 +8,9 @@ use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{CompactJws, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, strict_json};
+use super::compact::header_from_value;
+use super::strict_json::nests_deeper_than;
+use super::{CompactJws, Jwk, JwsAlgorithm, JwsError, JwsHeader, Signer, base64url, strict_json};
 use crate::cause::quoted;
 
 /// A JWS in the JWS JSON Serialization (RFC 7515 §7.2), decoded but not verified: a payload and
@@ -46,6 +48,9 @@ use crate::cause::quoted;
 ///   must be disjoint).
 /// - `crit` or `b64` in an unprotected header: both must be integrity-protected (RFC 7515
 ///   §4.1.11, RFC 7797 §3).
+/// - An unprotected header of the flattened syntax that nests more containers deep than the
+///   general syntax can hold, so that [`into_general`](Self::into_general) writes a JWS this
+///   function reads.
 ///
 /// Members this type does not know, at the top level and in a signature, are ignored as §7.2.1
 /// requires: they are held to the rule on repeated names, and neither built nor kept. A
@@ -112,6 +117,11 @@ impl JsonJws {
     /// that validating each of them, a key lookup included, stays cheap.
     pub const MAX_SIGNATURES: usize = 8;
 
+    /// The deepest an unprotected header may nest, itself counted: what the general syntax
+    /// holds within the 127 nested containers `serde_json` reads, under the top-level object,
+    /// `signatures` and the signature's object.
+    const MAX_HEADER_DEPTH: usize = 124;
+
     /// Decodes a JWS in the general or the flattened JWS JSON Serialization, without verifying
     /// anything.
     ///
@@ -175,6 +185,19 @@ impl JsonJws {
         let flattened = ["protected", "header", "signature"]
             .iter()
             .any(|member| object.contains_key(*member));
+        // The general syntax nests a signature two containers deeper than the flattened one,
+        // in `signatures` and an object of its own: an unprotected header this parser would
+        // not read there is refused here too, so that `into_general` writes what it reads.
+        if flattened
+            && object
+                .get("header")
+                .is_some_and(|header| nests_deeper_than(header, Self::MAX_HEADER_DEPTH))
+        {
+            return Err(invalid(format!(
+                "the unprotected header nests more than {} containers deep",
+                Self::MAX_HEADER_DEPTH
+            )));
+        }
         let entries = match object.swap_remove("signatures") {
             Some(_) if flattened => {
                 return Err(invalid(
@@ -605,8 +628,9 @@ fn protected_header(protected: &str) -> Result<Map<String, Value>, JwsError> {
 /// unprotected header. One signer gives the general syntax with one signature too:
 /// [`JsonJws::into_flattened`] makes it the flattened one.
 ///
-/// Every header is checked before the first signer is asked to sign, so that a refused call
-/// has used no key.
+/// Every header is checked, as it is written and as [`JsonSignature::decode`] reads it,
+/// before the first signer is asked to sign: a refused header has used no key. A signer that
+/// fails may follow signers that have signed; their signatures are dropped with the error.
 ///
 /// # Errors
 ///
@@ -616,7 +640,9 @@ fn protected_header(protected: &str) -> Result<Map<String, Value>, JwsError> {
 /// [`JwsError::UnencodedPayload`] for a header with `b64: false`,
 /// [`JwsError::UnsupportedCritical`] for one with `crit`, which this crate would not read
 /// back, [`JwsError::InvalidHeader`] for one that holds a parameter both in a field and under
-/// `additional`, and [`JwsError::Signer`] when a signer fails.
+/// `additional`, a registered parameter under `additional` that is not of its type, `b64`
+/// (which RFC 7797 §6 has `crit` name) or a `jwk` with a private key, and
+/// [`JwsError::Signer`] when a signer fails.
 pub async fn encode_json(
     payload: &[u8],
     signers: &[(&JwsHeader, &dyn Signer)],
@@ -638,9 +664,6 @@ pub async fn encode_json(
                 signer: signer.alg(),
             });
         }
-        if let Some(crit) = &header.crit {
-            return Err(JwsError::UnsupportedCritical(crit.clone()));
-        }
         // Serializing a header cannot fail: every field is a string, a list, a `Jwk` or a
         // `Value`.
         let header_json = serde_json::to_vec(header).map_err(|e| JwsError::InvalidHeader {
@@ -648,7 +671,21 @@ pub async fn encode_json(
             source: Some(e),
         })?;
         let encoded = base64url::encode(&header_json);
-        protected_header(&encoded)?;
+        // The header as it is signed, and read back: a parameter under `additional` is held to
+        // the rules of its field.
+        let written = protected_header(&encoded)?;
+        if written.contains_key("b64") {
+            return Err(invalid_header(
+                "`b64` in a header; RFC 7797 §6 has `crit` name it, which this crate does not \
+                 write. Leave it out: the payload is base64url without it",
+            ));
+        }
+        let read = header_from_value(Value::Object(written))?;
+        if read.jwk.as_ref().is_some_and(Jwk::is_private) {
+            return Err(invalid_header(
+                "the `jwk` holds a private key; a header carries a public one (RFC 7515 §4.1.3)",
+            ));
+        }
         protected.push(encoded);
     }
     let encoded: Arc<str> = base64url::encode(payload).into();

@@ -188,6 +188,42 @@ fn serialization_round_trips_in_both_syntaxes() {
 }
 
 #[test]
+fn a_flattened_jws_parses_only_with_a_header_the_general_syntax_holds() {
+    // An unprotected header of `depth` nested containers, itself counted.
+    let nested = |depth: usize| {
+        let mut header = json!({"x": "y"});
+        for _ in 1..depth {
+            header = json!({ "x": header });
+        }
+        header
+    };
+    let protected = protected(r#"{"alg":"ES256"}"#);
+
+    let deepest = JsonJws::parse(&flattened(&protected, Some(&nested(124)))).unwrap();
+    let general = deepest.clone().into_general();
+    assert_eq!(JsonJws::parse(&general.to_string()).unwrap(), general);
+    assert_eq!(
+        JsonJws::parse(&general.to_string())
+            .unwrap()
+            .into_flattened()
+            .unwrap(),
+        deepest
+    );
+
+    // One more, and the general syntax would nest beyond what `serde_json` reads.
+    let too_deep = flattened(&protected, Some(&nested(125)));
+    assert!(matches!(
+        JsonJws::parse(&too_deep),
+        Err(JwsError::InvalidJsonSerialization { reason, .. }) if reason.contains("nests")
+    ));
+    let general = json!({
+        "payload": "",
+        "signatures": [{ "protected": protected, "header": nested(125), "signature": "AA" }]
+    });
+    assert!(serde_json::from_str::<Value>(&general.to_string()).is_err());
+}
+
+#[test]
 fn syntax_is_changed_on_request() {
     let flattened = JsonJws::parse(RFC7515_A7).unwrap();
     let general = flattened.clone().into_general();
@@ -759,6 +795,67 @@ async fn encode_json_checks_every_header_before_it_signs() {
         .await
         .unwrap();
     assert_eq!(first.1.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn encode_json_reads_each_header_back_before_it_signs() {
+    let first = Counting(Ed25519Signer::rfc8037(), 0.into());
+    let eddsa = JwsHeader::new(JwsAlgorithm::EdDSA);
+    let with = |name: &str, value: Value| {
+        let mut header = eddsa.clone();
+        header.additional.insert(name.to_owned(), value);
+        header
+    };
+    // RFC 8037 Appendix A.1, with and without its private part.
+    let private: Jwk = serde_json::from_value(json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "d": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+        "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    }))
+    .unwrap();
+    let mut private_field = eddsa.clone();
+    private_field.jwk = Some(private.clone());
+
+    for (bad, expected) in [
+        // RFC 7797 §6 has `crit` name `b64`, which this crate does not write.
+        (with("b64", json!(true)), "`b64`"),
+        // A `jwk` is a public key (RFC 7515 §4.1.3), as a field or under `additional`.
+        (private_field, "private key"),
+        (
+            with("jwk", serde_json::to_value(&private).unwrap()),
+            "private key",
+        ),
+        // A registered parameter under `additional` is held to the type of its field.
+        (with("kid", json!(1)), "malformed"),
+    ] {
+        let error = encode_json(b"{}", &[(&eddsa, &first), (&bad, &first)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, JwsError::InvalidHeader { reason, .. } if reason.contains(expected)),
+            "{expected}: {error:?}"
+        );
+    }
+    // `crit` under `additional` is the `crit` of the field.
+    assert!(matches!(
+        encode_json(
+            b"{}",
+            &[(&eddsa, &first), (&with("crit", json!(["exp"])), &first)]
+        )
+        .await,
+        Err(JwsError::UnsupportedCritical(names)) if names == ["exp"]
+    ));
+    assert_eq!(first.1.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // The public key is what a header carries.
+    let mut public = eddsa.clone();
+    public.jwk = Some(private.public());
+    let jws = encode_json(b"{}", &[(&public, &first)]).await.unwrap();
+    assert_eq!(
+        jws.first_signature().decode().unwrap().header().jwk,
+        Some(private.public())
+    );
 }
 
 #[tokio::test]

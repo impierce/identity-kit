@@ -782,6 +782,29 @@ async fn sign_json_checks_every_header_before_the_first_signature_is_made() {
             with(&|header| header.kid = Some("issuer-key-1".to_owned())),
             "the headers of signatures 0 and 1 name the same key",
         ),
+        // `typ` is compared as it is written, from a field or from `additional`.
+        (
+            with(&|header| {
+                header.typ = None;
+                header.additional.insert("typ".to_owned(), json!("jwt"));
+            }),
+            "the headers of signatures 0 and 1 differ in `typ`",
+        ),
+        // Without a `kid`, a parameter names a key only as a validator reads it.
+        (
+            with(&|header| {
+                header.kid = None;
+                header.additional.insert("x5c".to_owned(), json!([]));
+            }),
+            "the header of signature 1 names no key",
+        ),
+        (
+            with(&|header| {
+                header.kid = None;
+                header.additional.insert("jku".to_owned(), Value::Null);
+            }),
+            "the header of signature 1 names no key",
+        ),
         (
             with(&|header| {
                 header
@@ -826,6 +849,69 @@ async fn sign_json_checks_every_header_before_the_first_signature_is_made() {
     // header of the single signature is the caller's to choose.
     let unnamed = JwsHeader::new(JwsAlgorithm::EdDSA);
     claims().sign_json(&[(&unnamed, &first)]).await.unwrap();
+}
+
+#[tokio::test]
+async fn sign_json_refuses_too_many_signers_and_a_disclosure_twice_before_it_signs() {
+    let first = Counting(Ed25519Signer::rfc8037(), AtomicUsize::new(0));
+    let claims = || SdJwtBuilder::new(json!({"a": 1}).as_object().unwrap().clone());
+    let eddsa = JwsHeader::new(JwsAlgorithm::EdDSA).with_kid("issuer-key-1");
+
+    // More signers than a JWS carries, before their headers are compared: these nine name
+    // one key.
+    let nine = vec![(&eddsa, &first as &dyn Signer); 9];
+    assert!(matches!(
+        claims().sign_json(&nine).await,
+        Err(SdJwtError::Jws(JwsError::TooManySignatures {
+            count: 9,
+            max: 8
+        }))
+    ));
+    // Two equal array elements concealed with one salt make one disclosure twice, which a
+    // parser refuses.
+    let twice = SdJwtBuilder::new(json!({"a": [1, 1]}).as_object().unwrap().clone())
+        .conceal(claim_path!["a", 0])
+        .conceal(claim_path!["a", 1])
+        .with_salt_generator(|| "c2FsdA".to_owned());
+    assert!(matches!(
+        twice.sign_json(&[(&eddsa, &first)]).await,
+        Err(SdJwtError::DuplicateDisclosure(_))
+    ));
+    assert_eq!(first.1.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_compact_sd_jwt_with_a_disclosure_twice_does_not_convert() {
+    let (sd_jwt, _, _) = issue().await;
+    let compact = sd_jwt.to_compact(0).unwrap();
+    let disclosure = compact.disclosures()[0].clone();
+    let twice = SdJwt::new(compact.jwt().clone(), vec![disclosure.clone(), disclosure]);
+    assert!(matches!(
+        SdJwtJson::from_compact(&twice),
+        Err(SdJwtError::DuplicateDisclosure(_))
+    ));
+}
+
+#[test]
+fn the_claims_a_key_binding_sets_are_not_replaced() {
+    let binding = KeyBinding::new("https://verifier.example.org", "1234567890", now())
+        .with_claim("aud", "https://other.example.org")
+        .with_claim("iat", 1)
+        .with_claim("nonce", "other")
+        .with_claim("sd_hash", "other")
+        .with_claim("purpose", "age check");
+    let claims = binding.claims("fMV05vuMARs3uG0Dg0BYd_7mQR9EGBkRof0cTZyuqXE".to_owned());
+    let written = serde_json::to_value(&claims).unwrap();
+    assert_eq!(
+        written,
+        json!({
+            "aud": "https://verifier.example.org",
+            "iat": now().unix_seconds(),
+            "nonce": "1234567890",
+            "sd_hash": "fMV05vuMARs3uG0Dg0BYd_7mQR9EGBkRof0cTZyuqXE",
+            "purpose": "age check"
+        })
+    );
 }
 
 #[tokio::test]

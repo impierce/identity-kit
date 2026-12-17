@@ -169,8 +169,11 @@ validator.
   alone does not make it present.
 - With the default options every signature counts, so an SD-JWT with one signature in an
   algorithm this build does not know (a newer algorithm, or one whose Cargo feature is off) is
-  refused. A verifier that wants such signatures ignored lists the algorithms it accepts, for
-  instance `JwsAlgorithm::ALL`, every algorithm the crate knows.
+  refused. A verifier that wants such signatures ignored lists the algorithms it verifies.
+  `JwsAlgorithm::ALL`, every algorithm the crate knows, ignores only the names the crate does
+  not know: an algorithm whose Cargo feature is off is in it, so a signature in that algorithm
+  still counts and fails. A list without the algorithms of the features that are off ignores
+  those too.
 - A verifier that wants to refuse credentials with signatures it does not know reads
   `ValidatedSdJwtVc::signatures`; the validator does not decide that.
 - An intermediary can remove, exchange or add signatures after the first without breaking the

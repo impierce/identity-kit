@@ -6,7 +6,9 @@ use core::str::FromStr;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::sd_jwt::{hash_algorithm, kept_at, parse_disclosures, process, selected};
+use super::sd_jwt::{
+    check_distinct, hash_algorithm, kept_at, parse_disclosures, process, selected,
+};
 use super::{
     ClaimPath, Disclosure, HashAlgorithm, KB_JWT_TYP, KeyBinding, Processed, SdJwt, SdJwtError,
 };
@@ -201,7 +203,8 @@ impl SdJwtJson {
     }
 
     /// `jws` with `disclosures` and `key_binding`, which replace what its first unprotected
-    /// header carries.
+    /// header carries; none of the disclosures given twice, as [`parse`](Self::parse) has
+    /// them.
     pub(super) fn assemble(
         jws: JsonJws,
         disclosures: Vec<Disclosure>,
@@ -223,6 +226,7 @@ impl SdJwtJson {
                 }
             }
         }
+        check_distinct(&disclosures)?;
         let mut sd_jwt = Self {
             jws,
             disclosures,
@@ -268,8 +272,9 @@ impl SdJwtJson {
     /// # Errors
     ///
     /// [`SdJwtError::Jws`] when the protected header names a parameter twice
-    /// ([`JsonJws::from_compact`]), and [`SdJwtError::Format`] when it carries `disclosures` or
-    /// `kb_jwt`.
+    /// ([`JsonJws::from_compact`]), [`SdJwtError::Format`] when it carries `disclosures` or
+    /// `kb_jwt`, and [`SdJwtError::DuplicateDisclosure`] when `sd_jwt` holds a disclosure
+    /// twice, which [`parse`](Self::parse) would refuse.
     pub fn from_compact(sd_jwt: &SdJwt) -> Result<Self, SdJwtError> {
         let jws = JsonJws::from_compact(&sd_jwt.jwt().decode()?)?;
         Self::assemble(

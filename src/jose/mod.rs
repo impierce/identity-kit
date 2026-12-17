@@ -81,4 +81,6 @@ pub use jwk::{Jwk, KeyType};
 pub use ml_dsa::ml_dsa_external_mu;
 pub use multikey::KeyCodec;
 pub use one_or_many::OneOrMany;
+#[cfg(feature = "sd-jwt")]
+pub(crate) use strict_json::nests_deeper_than;
 pub use verifier::{DefaultVerifier, JwsVerifier};

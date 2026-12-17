@@ -258,6 +258,19 @@ impl SdJwt {
     }
 }
 
+/// Refuses a disclosure that `disclosures` holds twice, as [`parse_disclosures`] does.
+pub(super) fn check_distinct(disclosures: &[Disclosure]) -> Result<(), SdJwtError> {
+    let mut seen = HashSet::new();
+    for disclosure in disclosures {
+        if !seen.insert(disclosure.as_str()) {
+            return Err(SdJwtError::DuplicateDisclosure(
+                disclosure.as_str().to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The disclosures `parts` encode, in order, none of them empty or given twice.
 pub(super) fn parse_disclosures<'a>(
     parts: impl IntoIterator<Item = &'a str>,
@@ -697,17 +710,24 @@ impl KeyBinding {
         self
     }
 
-    /// The claims set of the key binding JWT, with `sd_hash`.
+    /// The claims set of the key binding JWT, with `sd_hash`. A further claim named `aud`,
+    /// `iat`, `nonce` or `sd_hash` is left out: the binding sets those, and a verifier checks
+    /// them.
     pub fn claims(&self, sd_hash: String) -> JwtClaims {
         let mut claims = JwtClaims::new().with_aud(self.audience.clone());
         claims.iat = Some(self.issued_at);
+        claims.additional = self
+            .additional
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "aud" | "iat" | "nonce" | "sd_hash"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         claims
             .additional
             .insert("nonce".to_owned(), Value::String(self.nonce.clone()));
         claims
             .additional
             .insert("sd_hash".to_owned(), Value::String(sd_hash));
-        claims.additional.extend(self.additional.clone());
         claims
     }
 }

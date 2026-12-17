@@ -860,7 +860,12 @@ impl KeyResolver for CompositeKeyResolver {
         Err(KeyResolutionError::unsupported(key))
     }
 
-    /// The first answer of the resolvers, in the order they are tried.
+    /// The answer of the resolver that resolves `key`, as
+    /// [`resolve_key_at`](KeyResolver::resolve_key_at) picks it: the first that does not
+    /// find `key` unsupported. A later resolver does not answer for a key an earlier one
+    /// resolved, nor for one it failed on: the anchor must be that of the key's own path.
+    ///
+    /// The key is resolved again to tell which resolver that is.
     async fn trust_anchor_at(
         &self,
         key: &KeyReference,
@@ -868,8 +873,10 @@ impl KeyResolver for CompositeKeyResolver {
         now: i64,
     ) -> Option<Vec<u8>> {
         for resolver in &self.resolvers {
-            if let Some(anchor) = resolver.trust_anchor_at(key, role, now).await {
-                return Some(anchor);
+            match resolver.resolve_key_at(key, role, now).await {
+                Err(KeyResolutionError::Unsupported(_)) => {}
+                Ok(_) => return resolver.trust_anchor_at(key, role, now).await,
+                Err(_) => return None,
             }
         }
         None

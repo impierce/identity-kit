@@ -702,6 +702,53 @@ async fn composite_tries_resolvers_in_order() {
     );
 }
 
+/// Resolves every reference to the Ed25519 key of RFC 8037, and answers the trust anchor
+/// `b"anchor"` for it.
+struct Anchored;
+
+#[async_trait::async_trait]
+impl KeyResolver for Anchored {
+    async fn resolve_key(&self, _: &KeyReference, _: KeyRole) -> Result<Jwk, KeyResolutionError> {
+        Ok(ed25519())
+    }
+
+    async fn trust_anchor_at(&self, _: &KeyReference, _: KeyRole, _: i64) -> Option<Vec<u8>> {
+        Some(b"anchor".to_vec())
+    }
+}
+
+#[tokio::test]
+async fn composite_answers_the_anchor_of_the_resolver_that_resolves_the_key() {
+    let anchor = |composite: CompositeKeyResolver| async move {
+        let reference = KeyReference::Jwk(Box::new(ed25519()));
+        composite
+            .trust_anchor_at(&reference, KeyRole::Issuer, 0)
+            .await
+    };
+    let unsupported = Fixed::new(|| {
+        Err(KeyResolutionError::unsupported(&KeyReference::X509Chain(
+            Vec::new(),
+        )))
+    });
+
+    // A resolver that declines the key leaves the answer to the next.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(unsupported)
+        .with(Anchored);
+    assert_eq!(anchor(composite).await, Some(b"anchor".to_vec()));
+    // The resolver that resolves the key answers for it, with no anchor here: a later one
+    // knows nothing of the key the validator verified.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(Fixed::new(|| Ok(ed25519())))
+        .with(Anchored);
+    assert_eq!(anchor(composite).await, None);
+    // Nor does a later one answer for a key an earlier one failed on.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(Fixed::new(|| Err(KeyResolutionError::msg("not found"))))
+        .with(Anchored);
+    assert_eq!(anchor(composite).await, None);
+}
+
 #[tokio::test]
 async fn composite_of_the_crate_resolvers() {
     let composite = CompositeKeyResolver::new()

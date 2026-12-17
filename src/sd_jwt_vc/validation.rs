@@ -225,7 +225,10 @@ pub struct SdJwtValidationOptions {
     /// Without a list, every signature counts, one in an algorithm this build does not know
     /// included (a newer algorithm, or one whose Cargo feature is off): it cannot be verified,
     /// so the SD-JWT is refused. A verifier that wants such signatures ignored lists the
-    /// algorithms it accepts; [`JwsAlgorithm::ALL`] is every one this crate knows.
+    /// algorithms it verifies. [`JwsAlgorithm::ALL`], every one this crate knows, ignores only
+    /// the names this crate does not know: an algorithm whose Cargo feature is off is in it,
+    /// so a signature in that algorithm still counts and fails. A list without the algorithms
+    /// of the features that are off ignores those too.
     pub accepted_algorithms: AcceptedAlgorithms,
     /// The algorithms the SD-JWT must be signed in; none by default. For each of them, one of
     /// the signatures that count must be in that algorithm, or validation fails with
@@ -1527,12 +1530,31 @@ fn naming_header<C: Member>(
     if credential.issuer().is_none() && !header.additional.contains_key("x5c") {
         return Err(ValidationError::from(CredentialError::MissingClaim("iss")).into());
     }
+    // A header that makes no key reference fails here too, as resolution would fail on it:
+    // before the key of any signature is looked for.
+    KeyReference::header_candidates(&header, credential.issuer())
+        .map_err(|error| SdJwtValidationError::from(ValidationError::KeyReference(error)))?;
     Ok(header)
 }
 
 /// Whether `a` and `b` are one public key: by their thumbprints (RFC 7638), which leave out
-/// what does not make the key.
+/// what does not make the key, and an RSA key by the values of its modulus and exponent.
+///
+/// RFC 7518 §6.3.1 forbids a leading zero octet in `n` or `e`, but a verifier reads a key
+/// with one as the key without it (`Jwk::rsa_public_key`), and so must this comparison: the
+/// thumbprint of the two spellings differs.
 fn same_key(a: &Jwk, b: &Jwk) -> bool {
+    if let (Ok((a_n, a_e)), Ok((b_n, b_e))) = (a.rsa_public_components(), b.rsa_public_components())
+    {
+        let value = |octets: &[u8]| -> Vec<u8> {
+            octets
+                .iter()
+                .copied()
+                .skip_while(|&octet| octet == 0)
+                .collect()
+        };
+        return value(&a_n) == value(&b_n) && value(&a_e) == value(&b_e);
+    }
     match (a.thumbprint_sha256(), b.thumbprint_sha256()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a.public() == b.public(),
@@ -1599,5 +1621,37 @@ impl<R: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for SdJwtCredent
             .field("verifier", &self.verifier)
             .field("status", &self.status.as_ref().map(|_| "StatusCheck"))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::jose::base64url;
+
+    /// The modulus of the RSA key of RFC 7515 Appendix A.2.
+    const RFC7515_A2_N: &str = "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ";
+
+    fn rsa(n: &str, e: &str) -> Jwk {
+        serde_json::from_value(json!({"kty": "RSA", "n": n, "e": e})).unwrap()
+    }
+
+    #[test]
+    fn an_rsa_key_is_the_same_key_with_a_leading_zero_octet() {
+        let padded = |value: &str| {
+            let mut octets = vec![0];
+            octets.extend(base64url::decode(value).unwrap());
+            base64url::encode(&octets)
+        };
+        let key = rsa(RFC7515_A2_N, "AQAB");
+        assert!(same_key(&key, &rsa(&padded(RFC7515_A2_N), "AQAB")));
+        assert!(same_key(&key, &rsa(RFC7515_A2_N, &padded("AQAB"))));
+        // Another exponent, or a modulus one octet shorter, is another key.
+        assert!(!same_key(&key, &rsa(RFC7515_A2_N, "AQAD")));
+        let mut shorter = base64url::decode(RFC7515_A2_N).unwrap();
+        shorter.pop();
+        assert!(!same_key(&key, &rsa(&base64url::encode(&shorter), "AQAB")));
     }
 }

@@ -4,9 +4,13 @@ use core::fmt;
 
 use serde_json::{Map, Value};
 
+use super::sd_jwt::check_distinct;
 use super::sd_jwt::{ELLIPSIS_KEY, SD_KEY};
 use super::{ClaimPath, Disclosure, HashAlgorithm, SdJwt, SdJwtError, SdJwtJson};
-use crate::jose::{JwsHeader, Signer, base64url, encode_compact, encode_json};
+use crate::jose::{
+    JsonJws, JwsError, JwsHeader, Signer, base64url, encode_compact, encode_json, nests_deeper_than,
+};
+use crate::resolver::KeyReference;
 
 /// Turns a claims set into an SD-JWT payload and its disclosures: the claims at the paths
 /// given to [`conceal`](Self::conceal) are replaced by digests, children before parents, so
@@ -194,25 +198,34 @@ impl SdJwtBuilder {
     /// One signer gives the general syntax with one signature;
     /// [`SdJwtJson::into_flattened`] makes it the flattened one (§8.2).
     ///
-    /// The headers are checked before the first signer is asked to sign, so that a refused
-    /// call has used no key, and so that what comes out is an SD-JWT a validator of this
-    /// crate does not refuse for its headers:
+    /// The headers and the disclosures are checked before the first signer is asked to sign,
+    /// so that a refused call has used no key, and so that what comes out is an SD-JWT a
+    /// validator of this crate does not refuse for them:
     ///
-    /// - every header has the same `typ`, or none has one;
-    /// - of several signers, each header names its key (`kid`, `jwk`, `x5c` or `jku`), and no
-    ///   two name the same one: the same `kid`, whatever else the headers carry, the same key
+    /// - every header has the same `typ`, as it is written, or none has one;
+    /// - of several signers, each header names its key: a `kid`, or a `jwk`, `x5c` or `jku`
+    ///   that a validator reads as a key reference ([`KeyReference::header_candidates`]), and
+    ///   no two name the same one: the same `kid`, whatever else the headers carry, the same key
     ///   by value, the same first certificate, or, without a `kid`, the same `jku`. A second
     ///   signature with a key adds nothing to the first, and validation refuses it by the same
     ///   rule. A [`Signer`] does not expose its key, so two headers that name one key
     ///   differently are not noticed here;
-    /// - no header has `crit`, `disclosures` or `kb_jwt`.
+    /// - no header has `crit`, `disclosures` or `kb_jwt`;
+    /// - no two disclosures are the same, as two equal values concealed with one salt would
+    ///   be: a parser refuses a disclosure given twice.
+    ///
+    /// A signer that fails may follow signers that have signed; their signatures are dropped
+    /// with the error.
     ///
     /// # Errors
     ///
     /// As [`encode`](Self::encode), or [`SdJwtError::Jws`] with what
     /// [`encode_json`](crate::jose::encode_json) refuses: no signer, too many, a header whose
     /// `alg` is not its signer's or with `crit`, a signer that fails. [`SdJwtError::Format`]
-    /// for headers the list above refuses.
+    /// for headers the list above refuses, and [`SdJwtError::DuplicateDisclosure`] for a
+    /// disclosure made twice.
+    ///
+    /// [`KeyReference::header_candidates`]: crate::resolver::KeyReference::header_candidates
     ///
     /// # Panics
     ///
@@ -221,8 +234,16 @@ impl SdJwtBuilder {
         self,
         signers: &[(&JwsHeader, &dyn Signer)],
     ) -> Result<SdJwtJson, SdJwtError> {
+        if signers.len() > JsonJws::MAX_SIGNATURES {
+            return Err(JwsError::TooManySignatures {
+                count: signers.len(),
+                max: JsonJws::MAX_SIGNATURES,
+            }
+            .into());
+        }
         check_json_headers(signers)?;
         let encoded = self.encode()?;
+        check_distinct(&encoded.disclosures)?;
         let payload = serde_json::to_vec(&encoded.payload).expect("a JSON object serializes");
         let jws = encode_json(&payload, signers).await?;
         SdJwtJson::assemble(jws, encoded.disclosures, None)
@@ -359,24 +380,6 @@ pub struct Encoded {
     pub disclosures: Vec<Disclosure>,
 }
 
-/// Whether `value` nests more than `limit` containers deep, descending no further than that:
-/// a value built in memory may nest far deeper than any parser of this crate reads, and the
-/// walk must not be what overflows the stack on it.
-fn nests_deeper_than(value: &Value, limit: usize) -> bool {
-    match value {
-        Value::Array(items) => {
-            limit == 0 || items.iter().any(|item| nests_deeper_than(item, limit - 1))
-        }
-        Value::Object(members) => {
-            limit == 0
-                || members
-                    .values()
-                    .any(|member| nests_deeper_than(member, limit - 1))
-        }
-        _ => false,
-    }
-}
-
 /// What names the key of a header, for [`name_one_key`]: its `kid`, the public part of its
 /// `jwk`, the first certificate of its `x5c` and its `jku`.
 fn key_names(header: &JwsHeader) -> [Option<Value>; 4] {
@@ -415,6 +418,13 @@ pub(super) fn name_one_key(a: &JwsHeader, b: &JwsHeader) -> bool {
 
 /// Checks the headers of [`SdJwtBuilder::sign_json`], as it documents.
 fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwtError> {
+    let typ = |header: &JwsHeader| {
+        header
+            .typ
+            .clone()
+            .map(Value::String)
+            .or_else(|| header.additional.get("typ").cloned())
+    };
     for (index, (header, _)) in signers.iter().enumerate() {
         for name in [SdJwtJson::DISCLOSURES, SdJwtJson::KB_JWT] {
             if header.additional.contains_key(name) {
@@ -424,7 +434,7 @@ fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwt
                 )));
             }
         }
-        if signers[0].0.typ != header.typ {
+        if typ(signers[0].0) != typ(header) {
             return Err(SdJwtError::Format(format!(
                 "the headers of signatures 0 and {index} differ in `typ`"
             )));
@@ -432,12 +442,15 @@ fn check_json_headers(signers: &[(&JwsHeader, &dyn Signer)]) -> Result<(), SdJwt
         if signers.len() == 1 {
             continue;
         }
-        let names = key_names(header);
-        if names.iter().all(Option::is_none) {
-            return Err(SdJwtError::Format(format!(
-                "the header of signature {index} names no key; of several signatures, each \
-                 names its own"
-            )));
+        if header.kid.is_none() {
+            // What a `kid` names is the application's to say; any other parameter is read
+            // as a validator reads it, so an empty `x5c` or a `jku` that is no URL names none.
+            if let Err(error) = KeyReference::header_candidates(header, None) {
+                return Err(SdJwtError::Format(format!(
+                    "the header of signature {index} names no key ({error}); of several \
+                     signatures, each names its own"
+                )));
+            }
         }
         if let Some(first) = signers[..index]
             .iter()

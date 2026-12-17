@@ -116,7 +116,7 @@ A signature of a JWS JSON serialized SD-JWT in an algorithm the validator accept
 _Avoid_: Valid signature (a counting signature may fail), required signature
 
 **Required algorithm**:
-An algorithm in which a JWS JSON serialized SD-JWT must have a counting signature for the validator to accept it (`SdJwtValidationOptions::required_algorithms`). The accepted algorithms say which signatures count; the required ones say which must be there (ADR 0014).
+An algorithm in which a JWS JSON serialized SD-JWT must have a counting signature for the validator to accept it. The accepted algorithms say which signatures count; the required ones say which must be there (ADR 0014).
 
 **Disclosure**:
 The salted, base64url-encoded claim an SD-JWT conceals by its digest and reveals only when the holder includes it.

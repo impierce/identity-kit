@@ -379,6 +379,24 @@ impl<'de> Visitor<'de> for UniqueVisitor<'_> {
     }
 }
 
+/// Whether `value` nests more than `limit` containers deep, descending no further than that:
+/// a value built in memory may nest far deeper than any parser of this crate reads, and the
+/// walk must not be what overflows the stack on it.
+pub(crate) fn nests_deeper_than(value: &Value, limit: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            limit == 0 || items.iter().any(|item| nests_deeper_than(item, limit - 1))
+        }
+        Value::Object(members) => {
+            limit == 0
+                || members
+                    .values()
+                    .any(|member| nests_deeper_than(member, limit - 1))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

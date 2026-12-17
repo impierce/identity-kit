@@ -1203,21 +1203,20 @@ async fn a_kid_may_stand_in_the_unprotected_header_and_nothing_else_may() {
         SdJwtJson::from_jws(jws).unwrap()
     };
 
-    // No signature names its key.
+    // No signature names its key: each fails before any key is looked for.
     let results = signatures(
         validator
             .validate_json(&unnamed, &options())
             .await
             .unwrap_err(),
     );
-    assert_eq!(
-        fared(&results),
-        [("ES256", Failed), ("ML-DSA-65", NotExamined)]
-    );
-    assert!(matches!(
-        failure(&results, 0),
-        SdJwtValidationError::Validation(ValidationError::KeyReference(_))
-    ));
+    assert_eq!(fared(&results), [("ES256", Failed), ("ML-DSA-65", Failed)]);
+    for index in 0..2 {
+        assert!(matches!(
+            failure(&results, index),
+            SdJwtValidationError::Validation(ValidationError::KeyReference(_))
+        ));
+    }
     let results = signatures(
         validator
             .validate_json(&unnamed, &accepting([MlDsa65]))
@@ -2300,6 +2299,26 @@ async fn sign_json_does_not_write_what_validation_refuses() {
         }
         assert_eq!(signed(), 0);
     }
+    // More signers than a JWS carries, refused before their headers are compared.
+    let nine = vec![&counting as &dyn Signer; 9];
+    let too_many = |error: &SdJwtError| {
+        assert!(
+            matches!(
+                error,
+                SdJwtError::Jws(JwsError::TooManySignatures { count: 9, max: 8 })
+            ),
+            "{error:?}"
+        );
+    };
+    match builder().sign_json(&nine).await {
+        Err(SdJwtVcError::SdJwt(error)) => too_many(&error),
+        other => panic!("{other:?}"),
+    }
+    match builder_v2().sign_json(&nine).await {
+        Err(SdJwtCredentialV2Error::SdJwt(error)) => too_many(&error),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(signed(), 0);
     // A `kid` given to the builder names the key of a single signer that has none.
     let (validator, _) = validator(&keys);
     let named = builder()

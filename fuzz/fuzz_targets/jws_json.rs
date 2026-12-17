@@ -200,10 +200,14 @@ fn check_validated(
                 let alg = signature.alg().expect("a verified signature has a known `alg`");
                 assert!(options.accepted_algorithms.accepts(alg));
                 let jws = signature.decode().expect("a verified signature decodes");
+                let KeyReference::DidUrl(url) = reference else {
+                    panic!("the resolver resolves DID URLs only, not {reference:?}");
+                };
                 let (_, key) = ISSUER_KEYS
                     .iter()
-                    .find(|(_, key)| jws.verify(&DefaultVerifier, key).is_ok())
-                    .expect("a verified signature verifies under a key of the issuer");
+                    .find(|(id, _)| url.as_str() == *id)
+                    .expect("a verified signature names a key of the issuer");
+                assert!(jws.verify(&DefaultVerifier, key).is_ok());
                 assert!(!keys.contains(&key));
                 keys.push(key);
                 first.get_or_insert(reference);

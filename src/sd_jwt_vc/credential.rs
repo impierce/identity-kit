@@ -14,7 +14,7 @@ use super::{
 };
 use crate::cause::quoted;
 use crate::did::DidUrl;
-use crate::jose::{Jwk, JwsHeader, Signer};
+use crate::jose::{JsonJws, Jwk, JwsError, JwsHeader, Signer};
 use crate::resolver::{KeyReference, KeyReferenceError};
 use crate::status_list::Status;
 use crate::vc::JwtClaims;
@@ -685,6 +685,14 @@ pub(super) fn json_headers(
     kid: Option<&str>,
     typ: &str,
 ) -> Result<Vec<JwsHeader>, SdJwtError> {
+    // Before any header is made: the count bounds the work of every check that follows.
+    if signers.len() > JsonJws::MAX_SIGNATURES {
+        return Err(JwsError::TooManySignatures {
+            count: signers.len(),
+            max: JsonJws::MAX_SIGNATURES,
+        }
+        .into());
+    }
     if kid.is_some() && signers.len() > 1 {
         return Err(SdJwtError::Format(format!(
             "one `kid` was given for {} signers; each signature is named by its signer",
