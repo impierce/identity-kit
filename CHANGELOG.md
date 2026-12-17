@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/impierce/identity-kit/compare/v0.7.1...v0.7.2) - 2026-12-17
+
+### Added
+
+- *(resolver)* accept pinned end-entity certificates in `x5c` chains ([#221](https://github.com/impierce/identity-kit/pull/221))
+- *(resolver)* add key resolution policy per issuer ([#189](https://github.com/impierce/identity-kit/pull/189))
+
+### Documentation
+
+- *(sd-jwt)* document single unnamed signer and key binding claims ([#220](https://github.com/impierce/identity-kit/pull/220))
+
+### Fixed
+
+- *(resolver)* accept `x5c` leaves named like their CA ([#219](https://github.com/impierce/identity-kit/pull/219))
+
 ## [0.7.1](https://github.com/impierce/identity-kit/compare/v0.7.0...v0.7.1) - 2026-12-17
 
 ### Added
