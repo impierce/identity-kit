@@ -14,9 +14,9 @@ use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnch
 use sha2::{Digest as _, Sha256};
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter};
 use x509_cert::Certificate;
-use x509_cert::der::asn1::BitStringRef;
+use x509_cert::der::asn1::{AnyRef, BitStringRef};
 use x509_cert::der::oid::AssociatedOid as _;
-use x509_cert::der::{Decode as _, Encode as _, Tag};
+use x509_cert::der::{Decode as _, Encode as _, Reader as _, Tag};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
     AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAltName, SubjectKeyIdentifier,
@@ -559,28 +559,32 @@ enum Issuance {
     SelfSigned,
 }
 
-/// Whether `certificate`'s signature verifies with the key it holds itself, as `rustls-webpki`
-/// verifies one certificate's signature with another's key: by the algorithm of
-/// [`SIGNATURE_ALGORITHMS`] whose identifiers are, octet for octet, the content of the
-/// certificate's signature algorithm and of its key's algorithm. With no such algorithm the
-/// signature verifies with nothing, so no path can rest on it either.
-fn signed_by_own_key(certificate: &Certificate) -> Result<bool, x509_cert::der::Error> {
-    // The content of an `AlgorithmIdentifier`: its OID and its parameters, if any, without the
-    // SEQUENCE around them.
-    fn content(
-        identifier: &x509_cert::spki::AlgorithmIdentifierOwned,
-    ) -> Result<Vec<u8>, x509_cert::der::Error> {
-        let mut content = identifier.oid.to_der()?;
-        if let Some(parameters) = &identifier.parameters {
-            content.extend(parameters.to_der()?);
-        }
-        Ok(content)
+/// Whether the signature of `certificate`, decoded from `der`, verifies with the key it holds
+/// itself, as `rustls-webpki` verifies one certificate's signature with another's key: over
+/// the `TBSCertificate` as `der` carries it, by the algorithm of [`SIGNATURE_ALGORITHMS`]
+/// whose identifiers are, octet for octet, the content of the certificate's signature
+/// algorithm and of its key's algorithm. With no such algorithm the signature verifies with
+/// nothing, so no path can rest on it either.
+///
+/// The `TBSCertificate` is not encoded again from what was decoded: `x509-cert` reads some
+/// encodings that DER writes otherwise, such as an explicit `critical FALSE`, which DER leaves
+/// out as the default (X.690 §11.5), and the signature is over the octets as they are.
+fn signed_by_own_key(der: &[u8], certificate: &Certificate) -> Result<bool, x509_cert::der::Error> {
+    let (message, signature_algorithm) = AnyRef::from_der(der)?.sequence(|reader| {
+        let tbs = reader.tlv_bytes()?;
+        let algorithm = AnyRef::decode(reader)?;
+        // The signature, which `certificate` has already read.
+        reader.tlv_bytes()?;
+        Ok::<_, x509_cert::der::Error>((tbs, algorithm.value()))
+    })?;
+    let key = certificate.tbs_certificate().subject_public_key_info();
+    // The content of the key's `AlgorithmIdentifier`: its OID and its parameters, if any. An
+    // `AlgorithmIdentifier` has no DEFAULT to leave out, and DER reads only the one encoding of
+    // an OID and of a length, so this content is the one `der` carries.
+    let mut key_algorithm = key.algorithm.oid.to_der()?;
+    if let Some(parameters) = &key.algorithm.parameters {
+        key_algorithm.extend(parameters.to_der()?);
     }
-    let tbs = certificate.tbs_certificate();
-    let key = tbs.subject_public_key_info();
-    let signature_algorithm = content(certificate.signature_algorithm())?;
-    let key_algorithm = content(&key.algorithm)?;
-    let message = tbs.to_der()?;
     Ok(SIGNATURE_ALGORITHMS
         .iter()
         .filter(|algorithm| {
@@ -591,7 +595,7 @@ fn signed_by_own_key(certificate: &Certificate) -> Result<bool, x509_cert::der::
             algorithm
                 .verify_signature(
                     key.subject_public_key.raw_bytes(),
-                    &message,
+                    message,
                     certificate.signature().raw_bytes(),
                 )
                 .is_ok()
@@ -733,7 +737,7 @@ impl X509Certificate {
             .is_some_and(|(_, constraints)| constraints.ca);
         let issuance = if tbs.subject().to_der()? != tbs.issuer().to_der()? {
             Issuance::Other
-        } else if signed_by_own_key(&certificate)? {
+        } else if signed_by_own_key(der, &certificate)? {
             Issuance::SelfSigned
         } else {
             Issuance::SelfIssued
