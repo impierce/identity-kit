@@ -824,15 +824,12 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         options: &SdJwtValidationOptions,
     ) -> Result<ValidatedSdJwtCredentialV2, SdJwtValidationError> {
         // One validation time for the key, the claims and the status.
-        let time = options.time.pinned();
-        let options = &SdJwtValidationOptions {
-            time,
-            ..options.clone()
-        };
+        let mut options = options.clone();
+        options.time = options.time.pinned();
         let validated = self
-            .validate_credential_v2_unchecked_status(credential, options)
+            .validate_credential_v2_unchecked_status(credential, &options)
             .await?;
-        self.check_status_v2(&validated.credential, options.status, time)
+        self.check_status_v2(&validated.credential, options.status, options.time)
             .await?;
         Ok(validated)
     }
