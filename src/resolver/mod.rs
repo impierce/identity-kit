@@ -172,10 +172,12 @@ pub use jwt::{
     IssuerBinding, JwtValidationError, JwtValidationOptions, JwtValidator, ValidatedJwt,
 };
 pub use key::{
-    CompositeKeyResolver, DocumentKeyResolver, JwkResolver, KeyReference, KeyReferenceError,
-    KeyResolutionError, KeyResolver, KeyRole,
+    CompositeKeyResolver, DocumentKeyResolver, IssuerPath, JwkResolver, KeyReference,
+    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
 };
 pub(crate) use key::{JwsKeyError, resolve_jws_key};
+#[cfg(feature = "sd-jwt")]
+pub(crate) use key::{header_leaf_and_key_set, resolve_header_key};
 pub use producer::{DidProducer, Hosting, MethodCapabilities, ProduceError};
 pub use registry::{Resolver, ResolverBuilder};
 #[cfg(feature = "x509")]

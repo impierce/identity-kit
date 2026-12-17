@@ -8,6 +8,11 @@
 //!   [`SdJwt::sign_key_binding`] turns it into an SD-JWT+KB.
 //! - [`SdJwtBuilder`] issues: it conceals the claims at the given [`ClaimPath`]s, nested ones
 //!   recursively, adds decoys and signs with any [`Signer`](crate::jose::Signer).
+//! - [`SdJwtJson`] is the same data in the JWS JSON Serialization (RFC 9901 §8): one payload
+//!   under one or several signatures, each in an algorithm and under a `kid` of its own, the
+//!   disclosures and the key binding JWT in the first unprotected header. The builders issue
+//!   one with `sign_json`, and [`SdJwtCredentialValidator::validate_json`] validates one with
+//!   a result per signature (ADR 0014).
 //! - [`SdJwtVc`] is an SD-JWT VC: `typ: dc+sd-jwt`, a `vct`, the registered claims that may
 //!   not be selectively disclosed kept as such, [`SdJwtVcBuilder`] to issue one and
 //!   [`SdJwtCredentialValidator`] to validate one, key binding included.
@@ -64,6 +69,7 @@ mod credential_v2;
 mod disclosure;
 mod error;
 mod hash;
+mod json;
 mod sd_jwt;
 mod type_metadata;
 pub mod validation;
@@ -77,6 +83,7 @@ pub use credential_v2::{SdJwtCredentialV2, SdJwtCredentialV2Builder, SdJwtCreden
 pub use disclosure::Disclosure;
 pub use error::SdJwtError;
 pub use hash::HashAlgorithm;
+pub use json::SdJwtJson;
 pub use sd_jwt::{DisclosedClaim, ELLIPSIS_KEY, KB_JWT_TYP, KeyBinding, Processed, SD_KEY, SdJwt};
 
 pub use crate::vc::{ClaimPath, ClaimPathError, PathComponent};
@@ -86,7 +93,8 @@ pub use type_metadata::{
 };
 pub use validation::{
     KeyBindingOptions, KeyBindingPolicy, SdJwtCredentialValidator, SdJwtValidationError,
-    SdJwtValidationOptions, ValidatedSdJwtCredentialV2, ValidatedSdJwtVc,
+    SdJwtValidationOptions, SignatureOutcome, SignatureResult, ValidatedSdJwtCredentialV2,
+    ValidatedSdJwtVc,
 };
 
 // `#[deprecated]` has no effect on a `pub use` (rust-lang/rust#30827), so the old paths are

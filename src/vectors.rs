@@ -3,8 +3,9 @@
 //! SD-JWT VC, the Token Status List, VC-JOSE-COSE presentations, the DIF Well Known DID
 //! Configuration and DIF Linked Verifiable Presentation.
 //!
-//! Every constant is the text of the specification's example exactly as published, with a
-//! trailing newline; a compact token is one line, call `trim` before parsing it. The JOSE,
+//! Every constant is the specification's example, equal in value to the published one with the
+//! line breaks removed that the publication adds to fit its page width, and with a trailing
+//! newline; a compact token is one line, call `trim` before parsing it. The JOSE,
 //! DID and W3C VC examples the tests also use are short enough to live inline in the tests,
 //! and are not repeated here.
 //!
@@ -133,6 +134,20 @@ pub mod sd_jwt {
             KB_PAYLOAD = "sd_jwt/sd_jwt_vc/kb_payload.json";
             /// The claims the verifier obtains from the presentation.
             VERIFIED = "sd_jwt/sd_jwt_vc/verified.json";
+        }
+    }
+
+    /// §8: the simple example in the JWS JSON Serialization, without the line breaks the RFC
+    /// puts into its long strings.
+    pub mod json {
+        vectors! {
+            /// §8.2: the SD-JWT as issued, in the flattened syntax.
+            FLATTENED_ISSUANCE = "sd_jwt_json/rfc9901_8_2_flattened_issued.json";
+            /// §8.2: the presentation with key binding, in the flattened syntax.
+            FLATTENED_PRESENTATION = "sd_jwt_json/rfc9901_8_2_flattened_presented.json";
+            /// §8.3: the presentation with key binding, in the general syntax with two
+            /// signatures. The key of Appendix A.5 verifies the first.
+            GENERAL_PRESENTATION = "sd_jwt_json/rfc9901_8_3_general_presented.json";
         }
     }
 

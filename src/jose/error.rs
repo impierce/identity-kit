@@ -4,7 +4,7 @@ use core::fmt;
 use std::error::Error;
 
 use super::{JwsAlgorithm, KeyType};
-use crate::cause::cause;
+use crate::cause::{cause, quoted};
 
 /// Why a [`Jwk`](super::Jwk) cannot be built, or cannot be used the way it was asked to.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -118,7 +118,7 @@ pub enum VerificationError {
     InvalidSignature,
 }
 
-/// Why a compact JWS could not be decoded or produced.
+/// Why a JWS could not be decoded or produced, in the compact or the JSON serialization.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum JwsError {
@@ -144,7 +144,7 @@ pub enum JwsError {
         source: Option<serde_json::Error>,
     },
     /// The header `alg` is missing or not a [`JwsAlgorithm`].
-    #[error("unsupported JWS algorithm {0:?}")]
+    #[error("unsupported JWS algorithm {}", quoted(.0))]
     UnsupportedAlgorithm(String),
     /// The header has a `crit` member; this crate understands no extensions, so it must reject
     /// every one of them (RFC 7515 §4.1.11).
@@ -175,6 +175,28 @@ pub enum JwsError {
     /// The signer failed.
     #[error("signing failed: {0}")]
     Signer(#[source] SignError),
+    /// The input is not a JWS in the JWS JSON Serialization (RFC 7515 §7.2) as
+    /// [`JsonJws`](super::JsonJws) reads it. The source is the JSON error, when there is one.
+    #[error("invalid JWS JSON Serialization: {reason}{}", cause(.source.as_ref()))]
+    InvalidJsonSerialization {
+        /// What is wrong with it.
+        reason: String,
+        /// The JSON error.
+        source: Option<serde_json::Error>,
+    },
+    /// The JWS has more signatures than are accepted.
+    #[error("JWS has {count} signatures, more than the {max} accepted")]
+    TooManySignatures {
+        /// The number of signatures.
+        count: usize,
+        /// The most accepted: [`JsonJws::MAX_SIGNATURES`](super::JsonJws::MAX_SIGNATURES), or one
+        /// for the flattened syntax.
+        max: usize,
+    },
+    /// A Header Parameter is in both the protected and the unprotected header of a signature,
+    /// whose names must be disjoint (RFC 7515 §7.2.1).
+    #[error("header parameter {} is in both the protected and the unprotected header", quoted(.0))]
+    DuplicateHeaderParameter(String),
 }
 
 /// An error from a [`Signer`](super::Signer).

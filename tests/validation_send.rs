@@ -11,7 +11,7 @@ use std::future::Future;
 
 use identity_kit::jose::DefaultVerifier;
 use identity_kit::resolver::{JwtValidationOptions, JwtValidator, Resolver};
-use identity_kit::sd_jwt_vc::{SdJwt, SdJwtCredentialValidator, SdJwtValidationOptions};
+use identity_kit::sd_jwt_vc::{SdJwt, SdJwtCredentialValidator, SdJwtJson, SdJwtValidationOptions};
 use identity_kit::vc::Jwt;
 use identity_kit::vc::validation::{
     CredentialValidationOptions, JwtCredentialValidator, JwtPresentationValidator,
@@ -29,6 +29,7 @@ fn validation_futures_are_send(
     jwts: JwtValidator<Resolver, DefaultVerifier>,
     jwt: Jwt,
     sd_jwt: SdJwt,
+    sd_jwt_json: SdJwtJson,
 ) {
     assert_send(async move {
         let options = CredentialValidationOptions::default();
@@ -42,6 +43,8 @@ fn validation_futures_are_send(
         let options = SdJwtValidationOptions::default();
         let _ = sd_jwts.validate(&sd_jwt, &options).await;
         let _ = sd_jwts.validate_v2(&sd_jwt, &options).await;
+        let _ = sd_jwts.validate_json(&sd_jwt_json, &options).await;
+        let _ = sd_jwts.validate_json_v2(&sd_jwt_json, &options).await;
 
         let options = JwtValidationOptions::new();
         let _ = jwts.validate(jwt.as_str(), &options).await;

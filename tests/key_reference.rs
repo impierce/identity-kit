@@ -25,8 +25,8 @@ use identity_kit::jose::{
 };
 use identity_kit::methods::{DidJwk, DidKey};
 use identity_kit::resolver::{
-    CompositeKeyResolver, DereferenceError, DocumentKeyResolver, JwkResolver, KeyReference,
-    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
+    CompositeKeyResolver, DereferenceError, DocumentKeyResolver, IssuerPath, JwkResolver,
+    KeyReference, KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -702,6 +702,119 @@ async fn composite_tries_resolvers_in_order() {
     );
 }
 
+/// Resolves every reference to the Ed25519 key of RFC 8037, along the issuer path to the
+/// trust anchor `b"anchor"`.
+struct Anchored;
+
+#[async_trait::async_trait]
+impl KeyResolver for Anchored {
+    async fn resolve_key(&self, _: &KeyReference, _: KeyRole) -> Result<Jwk, KeyResolutionError> {
+        Ok(ed25519())
+    }
+
+    async fn resolve_key_and_path_at(
+        &self,
+        _: &KeyReference,
+        _: KeyRole,
+        _: i64,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        Ok(anchored())
+    }
+}
+
+fn anchored() -> ResolvedKey {
+    ResolvedKey::new(ed25519()).with_issuer_path(IssuerPath::new(Vec::new(), b"anchor".to_vec()))
+}
+
+/// Resolves the Ed25519 key of RFC 8037 without an issuer path the first time, and finds
+/// every reference unsupported after that, as no resolver should.
+#[derive(Default)]
+struct Flipping {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl KeyResolver for Flipping {
+    async fn resolve_key(&self, key: &KeyReference, _: KeyRole) -> Result<Jwk, KeyResolutionError> {
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(ed25519()),
+            _ => Err(KeyResolutionError::unsupported(key)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_key_comes_with_the_issuer_path_of_the_resolver_that_resolves_it() {
+    let reference = KeyReference::Jwk(Box::new(ed25519()));
+    let resolve = |composite: CompositeKeyResolver| {
+        let reference = reference.clone();
+        async move {
+            composite
+                .resolve_key_and_path_at(&reference, KeyRole::Issuer, 0)
+                .await
+        }
+    };
+    let unsupported = Fixed::new(|| {
+        Err(KeyResolutionError::unsupported(&KeyReference::X509Chain(
+            Vec::new(),
+        )))
+    });
+
+    // A resolver that declines the key leaves the answer to the next, path and all.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(unsupported)
+        .with(Anchored);
+    assert_eq!(resolve(composite).await.unwrap(), anchored());
+    // The resolver that resolves the key answers for it, here without an issuer path: a later
+    // one knows nothing of the key.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(Fixed::new(|| Ok(ed25519())))
+        .with(Anchored);
+    let resolved = resolve(composite).await.unwrap();
+    assert_eq!(resolved, ResolvedKey::new(ed25519()));
+    assert_eq!(resolved.issuer_path(), None);
+    // Nor does a later one answer for a key an earlier one failed on.
+    let composite = CompositeKeyResolver::new()
+        .with_shared(Fixed::new(|| Err(KeyResolutionError::msg("not found"))))
+        .with(Anchored);
+    assert!(matches!(
+        resolve(composite).await,
+        Err(KeyResolutionError::Failed(_))
+    ));
+    // The key and its path come from one call, so a resolver whose answer changes between
+    // calls cannot lend its key a later resolver's path.
+    let flipping = Arc::new(Flipping::default());
+    let composite = CompositeKeyResolver::new()
+        .with_shared(Arc::clone(&flipping) as Arc<dyn KeyResolver>)
+        .with(Anchored);
+    assert_eq!(
+        resolve(composite).await.unwrap(),
+        ResolvedKey::new(ed25519())
+    );
+    assert_eq!(flipping.calls.load(Ordering::SeqCst), 1);
+
+    // The wrappers of the crate forward the path; a resolver of keys alone names none.
+    let shared = Arc::new(Anchored);
+    let boxed: Box<dyn KeyResolver> = Box::new(Anchored);
+    let resolvers: [&dyn KeyResolver; 3] = [&shared, &boxed, &&Anchored];
+    for resolver in resolvers {
+        let resolved = resolver
+            .resolve_key_and_path_at(&reference, KeyRole::Issuer, 0)
+            .await
+            .unwrap();
+        assert_eq!(resolved, anchored());
+        let (key, path) = resolved.into_parts();
+        assert_eq!(key, ed25519());
+        assert_eq!(path.unwrap().anchor(), b"anchor");
+    }
+    let resolved = JwkResolver
+        .resolve_key_and_path_at(&reference, KeyRole::Issuer, 0)
+        .await
+        .unwrap();
+    assert_eq!(resolved.key(), &ed25519());
+    assert_eq!(resolved.issuer_path(), None);
+}
+
 #[tokio::test]
 async fn composite_of_the_crate_resolvers() {
     let composite = CompositeKeyResolver::new()
@@ -970,5 +1083,31 @@ fn display_of_references_and_errors() {
         KeyReferenceError::UnsupportedConfirmation("x5t#S256".to_owned())
             .to_string()
             .contains("`x5t#S256`")
+    );
+
+    // A `kid` is whatever the token says, in an unprotected header too: quoted, escaped and
+    // cut.
+    let refused = |kid: &str| {
+        let header: JwsHeader =
+            serde_json::from_value(json!({"alg": "EdDSA", "kid": kid})).unwrap();
+        KeyReference::header_candidates(&header, None)
+            .unwrap_err()
+            .to_string()
+    };
+    let kid = format!("evil\nline {}", "A".repeat(300));
+    assert_eq!(
+        refused(&kid),
+        format!(
+            "`kid` {:?}… is not a DID URL: missing `did:` scheme prefix",
+            &kid[..64]
+        )
+    );
+    let relative = format!("#{kid}");
+    assert_eq!(
+        refused(&relative),
+        format!(
+            "`kid` {:?}… is relative and `iss` is not a DID",
+            &relative[..64]
+        )
     );
 }

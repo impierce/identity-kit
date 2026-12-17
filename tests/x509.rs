@@ -1082,6 +1082,73 @@ async fn resolves_only_certificate_chains() {
     );
 }
 
+/// The key of a chain comes with the path the chain validates along: the subject name of its
+/// intermediate CA and the trust anchor it ends at, of those a resolver trusts. A chain that
+/// does not validate yields neither, and a key by value, or from a resolver that does not
+/// validate chains, comes without a path.
+#[tokio::test]
+async fn a_key_comes_with_the_issuer_path_its_chain_validates_along() {
+    let certified = certified();
+    let resolver = X509Resolver::new([other_anchor(), certified.anchor.clone()]).unwrap();
+    let chain = KeyReference::X509Chain(certified.chain.clone());
+    // The subject name of the intermediate CA, `OU=…, CN=x509-limbo-intermediate-pathlen-0`, as
+    // its certificate encodes it: the 104 octets after the version, serial, signature algorithm,
+    // issuer and validity of its `TBSCertificate`.
+    let intermediate = certified.chain[1][109..213].to_vec();
+    assert_eq!(intermediate[..2], [0x30, 102]);
+    let after = 31_536_000_002;
+    let shared = Arc::new(resolver.clone());
+    let composite = CompositeKeyResolver::new()
+        .with(JwkResolver)
+        .with(resolver.clone());
+    let resolvers: [&dyn KeyResolver; 4] = [&resolver, &shared, &&resolver, &composite];
+    for resolver in resolvers {
+        for role in [KeyRole::Issuer, KeyRole::Subject] {
+            let answer = resolver
+                .resolve_key_and_path_at(&chain, role, DEFAULT_TIME)
+                .await
+                .unwrap();
+            assert_eq!(answer.key(), &certified.key);
+            let path = answer.issuer_path().unwrap();
+            assert_eq!(path.anchor(), certified.anchor);
+            assert_eq!(path.intermediates(), std::slice::from_ref(&intermediate));
+        }
+        let error = resolver
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, after)
+            .await
+            .unwrap_err();
+        assert!(!error.is_unsupported(), "{error:?}");
+    }
+    // The other anchor alone does not certify the chain.
+    let other = X509Resolver::new([other_anchor()]).unwrap();
+    let error = other
+        .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap_err();
+    assert!(!error.is_unsupported(), "{error:?}");
+    let by_value = KeyReference::Jwk(Box::new(certified.key.clone()));
+    assert!(
+        resolver
+            .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
+    );
+    let answer = composite
+        .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap();
+    assert_eq!(answer.key(), &certified.key);
+    assert_eq!(answer.issuer_path(), None);
+    assert!(
+        JwkResolver
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
+    );
+}
+
 /// A signer with a chain names its key by `x5c`, and by nothing else.
 #[test]
 fn certified_signer_puts_the_chain_in_the_header() {

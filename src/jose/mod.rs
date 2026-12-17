@@ -1,5 +1,6 @@
 //! JSON Object Signing and Encryption: keys, algorithms, signature verification, the compact
-//! JWS serialization and, with `jwe`, the compact JWE serialization.
+//! JWS serialization and the JWS JSON Serialization and, with `jwe`, the compact JWE
+//! serialization.
 //!
 //! This is the crate's signature layer. Everything above it (DID documents, credentials) carries a
 //! [`Jwk`] and a [`JwsAlgorithm`] and hands signing input to a [`JwsVerifier`] or a [`Signer`]:
@@ -18,6 +19,10 @@
 //! - [`CompactJws`] decodes a compact serialization without verifying it; [`encode_compact`]
 //!   produces one with any [`Signer`], which is `async` because private keys live in key stores
 //!   and HSMs.
+//! - [`JsonJws`] decodes the JWS JSON Serialization (RFC 7515 §7.2), general or flattened: one
+//!   payload under up to [`JsonJws::MAX_SIGNATURES`] signatures, each a [`JsonSignature`] with a
+//!   protected header of its own, so that one payload can be signed in several algorithms.
+//!   [`encode_json`] produces one with several [`Signer`]s.
 //! - [`ecdsa_signature_from_der`] and [`normalize_ecdsa_signature`] turn what an HSM or a cloud
 //!   KMS returns for an ECDSA key into the JWS form: raw `r || s`, with a secp256k1 `s` in the
 //!   lower half of the group order.
@@ -48,6 +53,7 @@ mod claims;
 mod compact;
 mod ecdsa;
 mod error;
+mod json;
 #[cfg(feature = "jwe")]
 mod jwe;
 mod jwk;
@@ -55,6 +61,7 @@ pub(crate) mod ml_dsa;
 mod multikey;
 mod one_or_many;
 mod pkcs1;
+mod strict_json;
 mod verifier;
 
 pub use algorithm::{AcceptedAlgorithms, JwsAlgorithm, UnknownAlgorithm};
@@ -64,6 +71,9 @@ pub(crate) use claims::numeric_date;
 pub use compact::{CertifiedSigner, CompactJws, JwsHeader, Signer, encode_compact};
 pub use ecdsa::{ecdsa_signature_from_der, normalize_ecdsa_signature};
 pub use error::{EcdsaSignatureError, JwkError, JwsError, SignError, VerificationError};
+#[cfg(feature = "sd-jwt")]
+pub(crate) use json::write_header;
+pub use json::{JsonJws, JsonSignature, encode_json};
 #[cfg(feature = "jwe")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jwe")))]
 pub use jwe::{
@@ -73,4 +83,6 @@ pub use jwk::{Jwk, KeyType};
 pub use ml_dsa::ml_dsa_external_mu;
 pub use multikey::KeyCodec;
 pub use one_or_many::OneOrMany;
+#[cfg(feature = "sd-jwt")]
+pub(crate) use strict_json::nests_deeper_than;
 pub use verifier::{DefaultVerifier, JwsVerifier};
