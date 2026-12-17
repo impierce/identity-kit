@@ -5,6 +5,8 @@
 #![cfg(feature = "x509")]
 
 mod common;
+#[path = "x509/pinned.rs"]
+mod pinned;
 #[path = "x509/rfc9881.rs"]
 mod rfc9881;
 
@@ -786,10 +788,10 @@ fn validates_a_chain_to_the_key_of_its_leaf() {
         certified.key
     );
 
-    // A pinned intermediate is an anchor like a root.
-    let pinned = X509Resolver::new([certified.chain[1].clone()]).unwrap();
+    // An intermediate trusted as an anchor is one like a root.
+    let under_intermediate = X509Resolver::new([certified.chain[1].clone()]).unwrap();
     assert_eq!(
-        pinned
+        under_intermediate
             .validate(&certified.chain[..1], DEFAULT_TIME)
             .unwrap(),
         certified.key
@@ -904,7 +906,7 @@ fn a_trust_anchor_in_the_chain_changes_nothing() {
     let mut with_root = certified.chain.clone();
     with_root.push(root.clone());
     for (anchors, chain) in [
-        // The verifier pins the intermediate, alone or next to the root.
+        // The verifier trusts the intermediate as an anchor, alone or next to the root.
         (vec![intermediate.clone()], &certified.chain),
         (vec![root.clone(), intermediate.clone()], &certified.chain),
         (vec![intermediate], &with_root),

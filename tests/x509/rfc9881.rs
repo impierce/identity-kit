@@ -1,7 +1,8 @@
 //! ML-DSA certificates in an `x5c` chain (RFC 9881): the RFC's example certificates
 //! (`tests/rfc9881`), the `rfc9881::` testcases of x509-limbo (`tests/x509-limbo`), and chains
 //! issued here with the keys the RFCs publish, for what neither has an example of: paths that
-//! mix ML-DSA with other algorithms, and certificates RFC 9881 forbids.
+//! mix ML-DSA with other algorithms, and certificates RFC 9881 forbids. The pinning tests
+//! (`x509/pinned.rs`) issue their self-signed leaves here too.
 //!
 //! A certificate issued here is an input, not an oracle: what a test checks is whether the
 //! resolver accepts or refuses it as the RFC says. That an ML-DSA signature made elsewhere
@@ -135,7 +136,7 @@ const ED25519: &str = "1.3.101.112";
 
 /// The keys of the certificates issued here, each one a specification publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Key {
+pub(crate) enum Key {
     /// RFC 7515 Appendix A.3.
     P256,
     /// RFC 8037 Appendix A.1.
@@ -256,9 +257,9 @@ fn sign_with_seed<P: ml_dsa::MlDsaParams>(
 // ---------------------------------------------------------------------------------------------
 
 /// The bits of a `keyUsage` extension (RFC 5280 §4.2.1.3).
-const DIGITAL_SIGNATURE: u8 = 0;
+pub(crate) const DIGITAL_SIGNATURE: u8 = 0;
 const NON_REPUDIATION: u8 = 1;
-const KEY_ENCIPHERMENT: u8 = 2;
+pub(crate) const KEY_ENCIPHERMENT: u8 = 2;
 const DATA_ENCIPHERMENT: u8 = 3;
 const KEY_AGREEMENT: u8 = 4;
 const KEY_CERT_SIGN: u8 = 5;
@@ -298,13 +299,13 @@ fn extension_written(dotted: &str, critical: bool, explicit: bool, value: &[u8])
 
 /// Who issues a certificate: a name, and the key that signs.
 #[derive(Debug, Clone)]
-struct Issuer {
+pub(crate) struct Issuer {
     name: Vec<u8>,
     key: Key,
 }
 
 impl Issuer {
-    fn named(common_name: &str, key: Key) -> Self {
+    pub(crate) fn named(common_name: &str, key: Key) -> Self {
         Self {
             name: name(common_name),
             key,
@@ -331,7 +332,7 @@ impl Issuer {
 
 /// What a certificate says of its subject.
 #[derive(Debug, Clone)]
-struct Subject {
+pub(crate) struct Subject {
     name: Vec<u8>,
     spki: Vec<u8>,
     ca: bool,
@@ -345,7 +346,7 @@ struct Subject {
 
 impl Subject {
     /// `CN=example.com` with the DNS name `example.com`, whose key signs tokens.
-    fn leaf(key: Key) -> Self {
+    pub(crate) fn leaf(key: Key) -> Self {
         Self {
             name: name("example.com"),
             spki: key.spki(),
@@ -364,7 +365,7 @@ impl Subject {
     }
 
     /// With a critical `keyUsage` extension asserting `bits`, or with none.
-    fn with_key_usage(self, bits: Option<&[u8]>) -> Self {
+    pub(crate) fn with_key_usage(self, bits: Option<&[u8]>) -> Self {
         let extension = bits.map(|bits| (true, named_bits(bits)));
         self.with_key_usage_extensions(extension)
     }
@@ -386,7 +387,7 @@ impl Subject {
     }
 
     /// The certificate `issuer` signs for this subject.
-    fn issued_by(&self, issuer: &Issuer) -> Vec<u8> {
+    pub(crate) fn issued_by(&self, issuer: &Issuer) -> Vec<u8> {
         let algorithm = algorithm(issuer.key.oid());
         let tbs = self.tbs(&issuer.name, &algorithm);
         certificate(&tbs, &algorithm, &issuer.key.sign(&tbs))

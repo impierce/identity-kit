@@ -316,7 +316,7 @@ pub trait KeyResolver: Send + Sync {
 pub struct CompositeKeyResolver(..);   // first resolver that does not answer Unsupported
 // in the crate: Resolver (DidUrl), DocumentKeyResolver (DidUrl, over documents supplied by the caller), JwkResolver (Jwk by value), JwksResolver<C: HttpClient> (Jwks, feature `jwks`), X509Resolver (X509Chain, feature `x509`)
 
-pub struct X509Resolver { .. }      // new(anchors: DER), from_pem; validate(chain, now) -> Jwk
+pub struct X509Resolver { .. }      // new(anchors: DER), from_pem; with_pinned(leaves: DER), with_pinned_pem; validate(chain, now) -> Jwk
 pub struct X509Certificate { .. }   // from_der; subject, issuer, dns_names, uris, not_before, not_after, key identifiers, sha256_thumbprint, public_key, binds(iss); chain_matches_authority_key_identifiers(chain, aki)
 
 pub struct JwtValidator<R: KeyResolver, V: JwsVerifier = DefaultVerifier> { .. }   // validate, validate_as::<T>
@@ -398,7 +398,14 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   in. The leaf's key resolves to an `AKP` JWK, a path may mix ML-DSA with the other
   algorithms, and an ML-DSA key whose `keyUsage` encrypts or establishes keys is refused
   (RFC 9881 §5): in a chain as any other path error, in a trust anchor with
-  `X509Error::TrustAnchorKeyUsage`.
+  `X509Error::TrustAnchorKeyUsage`. Beside its trust anchors, or without any, an application
+  pins end-entity certificates it trusts for themselves (ADR 0015): a chain whose leaf is a
+  pinned certificate, octet for octet, validates without a path to a trust anchor and
+  although it is self-signed, still within its validity period; a pin is refused when it is a
+  CA certificate, when its `keyUsage` does not allow signing a token, or when its key is not
+  one a token is verified with. HAIP forbids a self-signed signing certificate, so a HAIP
+  deployment pins none. A pin applies to every token its resolver validates; an
+  `IssuerPolicy` entry with a resolver of its own holds it to one Issuer.
 - Plain JWTs: `JwtValidator` validates a JWT that is not a credential (an OAuth 2.0 access
   token, RFC 9068) per RFC 7519 §7.2 and RFC 8725: an `alg` allow-list, the expected `typ`
   (case-insensitive, `application/` optional), the signature under the key the

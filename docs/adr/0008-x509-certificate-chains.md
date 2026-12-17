@@ -1,6 +1,7 @@
 # ADR 0008: `x5c` certificate chains are validated by `rustls-webpki` against the application's trust anchors, and the verifier's resolvers choose the mechanism
 
-- Status: accepted; §2 amended by [ADR 0013](0013-ml-dsa-certificates-in-x509-chains.md)
+- Status: accepted; §2 amended by [ADR 0013](0013-ml-dsa-certificates-in-x509-chains.md), §3 by
+  [ADR 0015](0015-pinned-end-entity-certificates.md)
 - Date: 2026-11-11
 
 ## Context
@@ -58,7 +59,7 @@ anchor merely because it is included there)". It adds three things that shape th
      tightening one is not. Self-signed is meant as RFC 5280 §3.2 has it: self-issued (the
      subject is the issuer) and the signature verifies with the certificate's own key. A CA
      may name the certificates it issues after itself; such a leaf goes on to path building
-     like any other.
+     like any other. A leaf the application pins is exempt (ADR 0015).
    - every certificate of the chain parses, where `rustls-webpki` skips an intermediate it
      cannot read;
    - a trust anchor is a CA certificate (`basicConstraints` with `cA`, and `keyCertSign` when

@@ -77,6 +77,14 @@ The extension point that turns a key reference into a verified public key, under
 Which key resolution mechanisms and trust anchors a verifier allows for each Issuer (`IssuerKeyPolicy`, `IssuerPolicy`), so that a token cannot choose how its Issuer is verified by carrying `x5c` or not (SD-JWT VC, Security Considerations).
 _Avoid_: Trust policy (which subject may issue which credential, a decision the crate leaves to the application)
 
+**Trust anchor**:
+A CA certificate the verifier trusts, under which an `x5c` certificate chain validates when a certification path leads from its first certificate to it (RFC 5280 §6).
+_Avoid_: Root (an anchor may be an intermediate CA), pin (see below)
+
+**Pinned certificate**:
+An end-entity certificate the verifier trusts for itself (`X509Resolver::with_pinned`): an `x5c` chain whose first certificate it is, octet for octet, validates without a path to a trust anchor, and although it is self-signed.
+_Avoid_: Pinned CA or pinned intermediate (that is a trust anchor), `x509_hash` (the Verifier's claim about its certificate, not the verifier's trust in it)
+
 **Accepted algorithms**:
 The JWS algorithms a validator accepts a signature in (`AcceptedAlgorithms`), one list per signing party: the issuer of a credential, the holder of a presentation or of a key binding JWT, the Status Issuer. The list governs the `alg` of the JWS, not the algorithms the certificates of an `x5c` chain are signed in.
 _Avoid_: Supported algorithms (what the verifier can verify, not what it accepts)

@@ -313,6 +313,40 @@ async fn a_trust_anchor_speaks_only_for_the_issuers_it_is_configured_for() {
     assert!(is_chain(&validate(resolver, &chain).await.unwrap()));
 }
 
+/// A pinned certificate is trusted by the resolver that pins it, so it speaks for the Issuers
+/// whose entries hold that resolver (#197): pinned for `https://example.com`, the leaf
+/// validates that Issuer's chain without a trust anchor, and pinned for `https://pid.example`
+/// only, it does not.
+#[tokio::test]
+async fn a_pinned_certificate_speaks_only_for_the_issuers_it_is_configured_for() {
+    let keys = keys();
+    let pinned = || {
+        X509Resolver::new(Vec::<Vec<u8>>::new())
+            .unwrap()
+            .with_pinned([keys.chain[0].clone()])
+            .unwrap()
+    };
+    let chain = token(&keys, Names::Chain, Some(ISSUER)).await;
+
+    let resolver = PolicyKeyResolver::new(IssuerPolicy::new().with_chains(url(ISSUER), pinned()));
+    assert!(is_chain(&validate(resolver, &chain).await.unwrap()));
+
+    let resolver = PolicyKeyResolver::new(
+        IssuerPolicy::new()
+            .with_chains(url(ISSUER), other_chains())
+            .with_chains(url(PID), pinned()),
+    );
+    let error = validate(resolver, &chain).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            JwtValidationError::KeyResolution { key, source: KeyResolutionError::Failed(_) }
+                if is_chain(key)
+        ),
+        "{error:?}"
+    );
+}
+
 /// An Issuer is looked up as its URL: a spelling that a URL parser rewrites is refused, not
 /// sent to the fallback, where the key set of the Issuer it names would still bind it.
 #[tokio::test]
