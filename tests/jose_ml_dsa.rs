@@ -1,5 +1,6 @@
-//! ML-DSA in JOSE (RFC 9964): verification of the RFC 9964 Appendix A.1 JWS and of NIST ACVP
-//! signatures (`tests/acvp/`), and the external μ of remote signers.
+//! ML-DSA in JOSE (RFC 9964): verification of the RFC 9964 Appendix A.1 JWS, of NIST ACVP
+//! signatures (`tests/acvp/`) and of Project Wycheproof's ML-DSA verification vectors
+//! (`tests/wycheproof/`, Apache-2.0), and the external μ of remote signers.
 
 use identity_kit::jose::{
     CompactJws, DefaultVerifier, Jwk, JwkError, JwsAlgorithm, JwsVerifier as _, VerificationError,
@@ -164,6 +165,105 @@ fn ml_dsa_verification_without_the_feature_is_disabled() {
             JwsAlgorithm::MlDsa44
         ))
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wycheproof
+// ---------------------------------------------------------------------------------------------
+
+/// How the test cases of a Wycheproof file ended.
+#[cfg(feature = "ml-dsa")]
+#[derive(Debug, Default)]
+struct Tally {
+    verified: usize,
+    not_verified: usize,
+    refused_context: usize,
+    refused_key: usize,
+}
+
+/// Runs every test case of a Wycheproof ML-DSA verification file over `alg`, with
+/// `DefaultVerifier`, which verifies a JWS and the signature of a certificate
+/// (`resolver::X509Resolver`) with the same function:
+///
+/// - a key of another length than the parameter set's is no key, and its cases are invalid;
+/// - a case with a context string does not verify, whatever the file says of it: a JWS and a
+///   certificate are signed with the empty context string (RFC 9964 §5, RFC 9881 §3), and the
+///   file's verdict is for a verifier that is given the context;
+/// - any other case verifies exactly when the file says it is valid.
+#[cfg(feature = "ml-dsa")]
+fn run_wycheproof(json: &str, alg: JwsAlgorithm) -> Tally {
+    let file: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(file["algorithm"], alg.to_string());
+    let mut tally = Tally::default();
+    for group in file["testGroups"].as_array().unwrap() {
+        let public = Jwk::from_ml_dsa_public(alg, &hex(group["publicKey"].as_str().unwrap()));
+        for case in group["tests"].as_array().unwrap() {
+            let context = format!(
+                "tcId {} ({}, {})",
+                case["tcId"], case["comment"], case["flags"]
+            );
+            let Ok(public) = &public else {
+                assert_eq!(case["result"], "invalid", "{context}");
+                tally.refused_key += 1;
+                continue;
+            };
+            let message = hex(case["msg"].as_str().unwrap());
+            let signature = hex(case["sig"].as_str().unwrap());
+            let verified = DefaultVerifier
+                .verify(alg, &message, &signature, public)
+                .is_ok();
+            if case["ctx"].as_str().is_some_and(|ctx| !ctx.is_empty()) {
+                assert!(!verified, "{context} has a context string");
+                tally.refused_context += 1;
+            } else if case["result"] == "valid" {
+                assert!(verified, "{context} must verify");
+                tally.verified += 1;
+            } else {
+                assert!(!verified, "{context} must not verify");
+                tally.not_verified += 1;
+            }
+        }
+    }
+    let cases = tally.verified + tally.not_verified + tally.refused_context + tally.refused_key;
+    assert_eq!(file["numberOfTests"], cases);
+    // Seven cases with a context string, two of which the file has as valid, and two keys
+    // too short and two too long.
+    assert_eq!(
+        (tally.refused_context, tally.refused_key),
+        (7, 4),
+        "{tally:?}"
+    );
+    tally
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn wycheproof_ml_dsa_44_signatures() {
+    let tally = run_wycheproof(
+        include_str!("wycheproof/mldsa_44_verify_test.json"),
+        JwsAlgorithm::MlDsa44,
+    );
+    assert_eq!((tally.verified, tally.not_verified), (75, 94), "{tally:?}");
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn wycheproof_ml_dsa_65_signatures() {
+    let tally = run_wycheproof(
+        include_str!("wycheproof/mldsa_65_verify_test.json"),
+        JwsAlgorithm::MlDsa65,
+    );
+    assert_eq!((tally.verified, tally.not_verified), (77, 122), "{tally:?}");
+}
+
+#[cfg(feature = "ml-dsa")]
+#[test]
+fn wycheproof_ml_dsa_87_signatures() {
+    let tally = run_wycheproof(
+        include_str!("wycheproof/mldsa_87_verify_test.json"),
+        JwsAlgorithm::MlDsa87,
+    );
+    assert_eq!((tally.verified, tally.not_verified), (69, 161), "{tally:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

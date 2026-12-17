@@ -1,6 +1,6 @@
 # ADR 0008: `x5c` certificate chains are validated by `rustls-webpki` against the application's trust anchors, and the verifier's resolvers choose the mechanism
 
-- Status: accepted
+- Status: accepted; §2 amended by [ADR 0013](0013-ml-dsa-certificates-in-x509-chains.md)
 - Date: 2026-11-11
 
 ## Context

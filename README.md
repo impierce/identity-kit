@@ -59,7 +59,7 @@ All features are additive; the lower layer (`did`, `jose`, `keys`, `identity`, `
 | `domain-linkage` |   ✅    | DIF Well Known DID Configuration (`domain_linkage`); implies `vc` and `did-web`          |
 | `linked-vp`      |   ✅    | DIF Linked Verifiable Presentation (`linked_vp`); implies `vc` and `did-web`             |
 | `jwks`           |         | `resolver::JwksResolver`: the keys of an HTTPS issuer from its JWT VC issuer metadata; implies `did-web` |
-| `x509`           |         | `resolver::X509Resolver`: the key of an `x5c` certificate chain validated against your trust anchors, as HAIP requires; pulls in `rustls-webpki` and `x509-cert` |
+| `x509`           |         | `resolver::X509Resolver`: the key of an `x5c` certificate chain validated against your trust anchors, as HAIP requires, with ML-DSA certificates (RFC 9881) when `ml-dsa` is on; pulls in `rustls-webpki` and `x509-cert` |
 | `jwe`            |         | `jose::CompactJwe`: JWE with ECDH-ES on P-256 and AES-GCM, for encrypted responses; pulls in `aes-gcm` |
 | `utoipa`         |         | OpenAPI schemas (`utoipa::ToSchema`) for `DidDocument`, `VerificationMethod`, `Service`, `Jwk`, `JwsAlgorithm`, `Credential`, `Presentation`, `CredentialV2`, `PresentationV2`, `EnvelopedVc`, `EnvelopedVp`, `DomainLinkageConfiguration`, `ClaimPath`, `Jwt`, `SdJwt`, `TypeMetadata` and `StatusType` |
 | `test-vectors`   |         | `keys::testsuite`, the behavioural suite every key store must pass, and `vectors`, the specification vectors |
