@@ -77,7 +77,8 @@ fuzz_target!(|data: &[u8]| {
             .as_ref()
             .expect("a validated leaf is a certificate");
         assert_eq!(leaf.public_key().ok(), Some(key));
-        assert!(!leaf.is_self_issued() && !leaf.is_ca());
+        // Self-issued is allowed, as a CA may name a leaf after itself; self-signed is not.
+        assert!(!leaf.is_self_signed() && !leaf.is_ca());
     }
     // Binding reads the leaf again, whatever it is.
     let reference = KeyReference::X509Chain(chain);
