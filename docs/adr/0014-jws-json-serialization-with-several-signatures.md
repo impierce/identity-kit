@@ -64,22 +64,26 @@ validator.
    from the first unprotected header and refused anywhere else (§8.3: they "MUST be included in
    the first unprotected header and MUST NOT be present in any following unprotected headers"):
    in a later unprotected header, in any protected header (`from_compact` included), and as a
-   member of the JWS or of a signature, where earlier drafts had them and where a lenient
-   reader would see an SD-JWT that discloses nothing. `disclosures` is always written, as an
-   empty array when nothing is disclosed (§8.1 has it in every SD-JWT); one read without it has
-   no disclosures. Conversion to compact is per signature (`to_compact(index)`) and from compact
+   member of the JWS or of a signature, where earlier drafts had them and where a lenient reader
+   would see an SD-JWT that discloses nothing. `disclosures` is always written, as an empty
+   array when nothing is disclosed (§8.1 has it in every SD-JWT); one read without it has no
+   disclosures. Conversion to compact is per signature (`to_compact(index)`) and from compact
    gives the flattened syntax. The builders sign with several signers (`sign_json`), each with
    its own `alg` and `kid`, and check every header before the first signature is made, so that
    they do not write what a validator of this crate refuses: a header without a key, two that
    name one key, headers that differ in `typ`, `crit`, each header as it is written and read
-   back. Two headers name one key when they have the same `kid`, whatever else they carry (a
-   `kid` is the first reference a header makes), the same key by value (compared as keys, not
-   as JWKs), or the same first certificate, or, without a `kid`, the same `jku`; an `x5c` or
-   `jku` that makes no key reference names none. The validator refuses such headers by the
-   same rule, one function for both, so that the two cannot drift apart. A `kid` is accepted
-   as the application names it: the builders check that a header names a key, not that a
-   given validator can resolve it, and the SD-JWT VC validator identifies the issuer of an
-   SD-JWT without `iss` by an `x5c` chain alone.
+   back. In the generic `SdJwtBuilder` a header without a key is refused only when there are
+   several signers: a single signer may leave its key unnamed, as its compact `sign` may, and
+   the header is then the caller's to make resolvable. The credential builders
+   (`SdJwtVcBuilder`, `SdJwtCredentialV2Builder`) require a key reference of every signer, one
+   included, as the validators do. Two headers name one key when they have the same `kid`,
+   whatever else they carry (a `kid` is the first reference a header makes), the same key by
+   value (compared as keys, not as JWKs), or the same first certificate, or, without a `kid`,
+   the same `jku`; an `x5c` or `jku` that makes no key reference names none. The validator
+   refuses such headers by the same rule, one function for both, so that the two cannot drift
+   apart. A `kid` is accepted as the application names it: the builders check that a header
+   names a key, not that a given validator can resolve it, and the SD-JWT VC validator
+   identifies the issuer of an SD-JWT without `iss` by an `x5c` chain alone.
 5. **The key binding JWT covers the first signature.** RFC 9901 §8.1 takes `sd_hash` over a
    compact serialization "built by concatenating the protected header, the payload, and the
    signature", with the disclosures. The flattened syntax has one signature. For the general
@@ -191,8 +195,12 @@ validator.
   key binding, and cannot replace or move the first one without breaking it. A verifier that
   accepts only the algorithm of a later signature still needs the first one unchanged when it
   requires key binding.
-- The compact types are unchanged. `ValidatedSdJwtVc` and `ValidatedSdJwtCredentialV2` gained
-  `signatures`, with one entry for a compact SD-JWT.
+- The compact types are unchanged but for one behaviour. `ValidatedSdJwtVc` and
+  `ValidatedSdJwtCredentialV2` gained `signatures`, with one entry for a compact SD-JWT. The
+  one behaviour: `KeyBinding::claims`, which the compact `sign_key_binding` uses as well, no
+  longer writes a further claim named `aud`, `iat`, `nonce` or `sd_hash` over the binding's
+  own. Before, `with_claim("nonce", ...)` replaced the nonce the binding was made with; now
+  the binding's own values are written, the ones a verifier checks.
 - JWS JSON Serialization is not used for JWT credentials, presentations or status list tokens,
   and not for JWE (ADR 0009). Presenting an `SdJwtJson` over a protocol is for the protocol
   crate to define.
