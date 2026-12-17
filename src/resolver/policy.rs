@@ -307,8 +307,9 @@ impl IssuerPolicy {
     }
 
     /// This policy, holding `issuer` to `x5c` certificate chains as `resolver` validates them:
-    /// an `X509Resolver` built with the trust anchors permitted for `issuer`. Issuers that
-    /// share anchors share one resolver behind an [`Arc`].
+    /// an `X509Resolver` built with the trust anchors permitted for `issuer`, and the
+    /// certificates pinned for it. Issuers that share anchors share one resolver behind an
+    /// [`Arc`].
     #[cfg(feature = "x509")]
     #[cfg_attr(docsrs, doc(cfg(feature = "x509")))]
     #[must_use]

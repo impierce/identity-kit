@@ -65,7 +65,8 @@ const ML_DSA: [&str; 3] = [
 /// # What is checked
 ///
 /// The application supplies the trust anchors; the crate ships none, and a certificate is
-/// never trusted because the token carries it. For a chain `[leaf, intermediate…]`:
+/// never trusted because the token carries it. For a chain `[leaf, intermediate…]` whose
+/// leaf is not [pinned](#pinned-certificates):
 ///
 /// 1. The chain has at least one and at most [`MAX_CHAIN_LENGTH`](Self::MAX_CHAIN_LENGTH)
 ///    certificates.
@@ -121,11 +122,42 @@ const ML_DSA: [&str; 3] = [
 /// - **Name constraints on anything but DNS names**, which is why only a DNS name binds an
 ///   `iss` ([`X509Certificate::binds`]).
 /// - **Whether the chain leaves out the trust anchor.** HAIP forbids an issuer to include
-///   it. A verifier that pins an intermediate CA cannot tell an issuer's chain that includes
-///   it from a violation, and a copy of an anchor adds no trust, so such a chain validates.
+///   it. A verifier that trusts an intermediate CA as an anchor cannot tell an issuer's chain
+///   that includes it from a violation, and a copy of an anchor adds no trust, so such a
+///   chain validates.
 /// - **Who the subject is.** A valid chain says the key belongs to the subject of the leaf
 ///   under one of the trust anchors, not that this subject may issue a given credential:
 ///   that is the application's policy, with [`X509Certificate`] to read the subject from.
+///
+/// # Pinned certificates
+///
+/// Some parties have no CA to trust them through: a Verifier that signs its requests with
+/// one self-signed certificate, as interoperability test beds do with an `x509_hash` client
+/// identifier (OID4VP §5.9.3), or an Issuer whose CA is not published. An application that
+/// trusts such a certificate pins it ([`with_pinned`](Self::with_pinned)), beside its trust
+/// anchors or without any. A pin vouches for nothing but itself: a renewed certificate is
+/// pinned again.
+///
+/// A chain whose leaf is a pinned certificate, byte for byte, validates without a path to a
+/// trust anchor and although the leaf may be self-signed: the chain still has at most
+/// [`MAX_CHAIN_LENGTH`](Self::MAX_CHAIN_LENGTH) certificates that each read as one, the leaf
+/// is within its validity period at the validation time, and its `keyUsage` and key are
+/// those of checks 6 and 7, which [`with_pinned`](Self::with_pinned) holds a pin to. The
+/// other certificates of the chain play no part. The [issuer
+/// path](KeyResolver::resolve_key_and_path_at) has no intermediate CA, and the pinned
+/// certificate as its trust anchor. A chain whose leaf differs from every pin is validated as
+/// above.
+///
+/// HAIP forbids a self-signed signing certificate in every `x5c` it defines, the signed
+/// requests of `x509_hash` included, so a deployment that follows HAIP pins no self-signed
+/// certificate (ADR 0015).
+/// The hash an `x509_hash` client identifier carries is the Verifier's claim about the
+/// certificate of its own request, not a reason to pin it: what to pin is the application's
+/// to know, from its own list of the parties it trusts. To compare a certificate with such a
+/// hash, use [`X509Certificate::sha256_thumbprint`].
+///
+/// Pins apply to every token this resolver validates; to hold one to a single Issuer, give
+/// that Issuer its own resolver in an [`IssuerPolicy`](super::IssuerPolicy).
 ///
 /// # The issuer of a token
 ///
@@ -154,6 +186,7 @@ const ML_DSA: [&str; 3] = [
 #[derive(Clone)]
 pub struct X509Resolver {
     anchors: Vec<Anchor>,
+    pinned: Vec<Vec<u8>>,
 }
 
 /// A trust anchor: its certificate and when that is valid.
@@ -169,7 +202,7 @@ impl X509Resolver {
     pub const MAX_CHAIN_LENGTH: usize = 10;
 
     /// A resolver trusting `anchors`, DER-encoded certificates: root CAs, or any CA
-    /// certificate the application pins.
+    /// certificate the application trusts directly.
     ///
     /// Each anchor must be a CA certificate, one whose `basicConstraints` say `cA` and whose
     /// `keyUsage`, if it has one, asserts `keyCertSign`: whoever holds the key of an anchor
@@ -210,7 +243,10 @@ impl X509Resolver {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { anchors })
+        Ok(Self {
+            anchors,
+            pinned: Vec::new(),
+        })
     }
 
     /// A resolver trusting every certificate of `pem`, a concatenation of
@@ -221,19 +257,74 @@ impl X509Resolver {
     /// [`X509Error::InvalidPem`] when `pem` does not read as PEM or holds no certificate, and
     /// [`X509Error::InvalidCertificate`] when one of them is not a certificate.
     pub fn from_pem(pem: &str) -> Result<Self, X509Error> {
-        let anchors = CertificateDer::pem_slice_iter(pem.as_bytes())
-            .map(|certificate| certificate.map(|certificate| certificate.to_vec()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| X509Error::InvalidPem(e.to_string()))?;
-        if anchors.is_empty() {
-            return Err(X509Error::InvalidPem("no certificate".to_owned()));
+        Self::new(certificates_in_pem(pem)?)
+    }
+
+    /// This resolver, also trusting `pinned`, DER-encoded end-entity certificates, each for
+    /// itself: a chain whose first certificate is one of them, byte for byte, validates without
+    /// a path to a trust anchor and although it is self-signed ([Pinned
+    /// certificates](Self#pinned-certificates)).
+    ///
+    /// Each must be a certificate whose key signs tokens: not a CA certificate (one whose
+    /// `basicConstraints` say `cA`, which is a trust anchor if anything), with a `keyUsage`,
+    /// if it has one, that allows signing a token, and with a key of a kind the type
+    /// documentation lists that decodes as the key of a chain's first certificate does. An
+    /// elliptic curve point is not checked to lie on its curve beyond what that decoding does,
+    /// which for P-384 is its form only: a point off the curve verifies no signature. One
+    /// that is refused refuses them all. The validity period is checked at the validation
+    /// time, not here.
+    ///
+    /// # Errors
+    ///
+    /// [`X509Error::InvalidCertificate`] when one is not a certificate,
+    /// [`X509Error::PinnedCa`] when it is a CA certificate, [`X509Error::PinnedKeyUsage`] when
+    /// its key usage does not allow signing a token, and [`X509Error::PinnedKey`] when its key
+    /// is of a kind the type documentation does not list, or does not decode. The index is
+    /// that among the certificates of this call.
+    pub fn with_pinned<I, C>(mut self, pinned: I) -> Result<Self, X509Error>
+    where
+        I: IntoIterator<Item = C>,
+        C: Into<Vec<u8>>,
+    {
+        for (index, pin) in pinned.into_iter().enumerate() {
+            let pin = pin.into();
+            let certificate = X509Certificate::parse(&pin)
+                .map_err(|e| X509Error::invalid_certificate(index, e))?;
+            if certificate.is_ca() {
+                return Err(X509Error::PinnedCa { index });
+            }
+            if !certificate.may_sign_tokens() {
+                return Err(X509Error::PinnedKeyUsage { index });
+            }
+            certificate.public_key().map_err(|e| X509Error::PinnedKey {
+                index,
+                source: Box::new(e),
+            })?;
+            self.pinned.push(pin);
         }
-        Self::new(anchors)
+        Ok(self)
+    }
+
+    /// This resolver, also trusting every certificate of `pem`, a concatenation of
+    /// `-----BEGIN CERTIFICATE-----` blocks, as a pinned certificate
+    /// ([`with_pinned`](Self::with_pinned)).
+    ///
+    /// # Errors
+    ///
+    /// [`X509Error::InvalidPem`] when `pem` does not read as PEM or holds no certificate, and
+    /// the errors of [`with_pinned`](Self::with_pinned).
+    pub fn with_pinned_pem(self, pem: &str) -> Result<Self, X509Error> {
+        self.with_pinned(certificates_in_pem(pem)?)
     }
 
     /// The trust anchors, DER-encoded.
     pub fn anchors(&self) -> impl Iterator<Item = &[u8]> {
         self.anchors.iter().map(|anchor| anchor.der.as_ref())
+    }
+
+    /// The pinned certificates, DER-encoded.
+    pub fn pinned(&self) -> impl Iterator<Item = &[u8]> {
+        self.pinned.iter().map(Vec::as_slice)
     }
 
     /// Validates `chain`, the certificates of an `x5c` header, leaf first and DER-encoded, at
@@ -265,13 +356,23 @@ impl X509Resolver {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let leaf = &certificates[0];
+        let time = u64::try_from(now)
+            .map(|now| UnixTime::since_unix_epoch(Duration::from_secs(now)))
+            .map_err(|_| X509Error::InvalidTime(now))?;
+        if self.pinned.contains(leaf_der) {
+            // Its key usage and key were checked when it was pinned.
+            if let Some(outside) = outside_validity(now, leaf.not_before, leaf.not_after) {
+                return Err(X509Error::PathValidation(Box::new(outside)));
+            }
+            return Ok((
+                leaf.public_key()?,
+                IssuerPath::new(Vec::new(), leaf_der.clone()),
+            ));
+        }
         if leaf.is_self_signed() {
             return Err(X509Error::SelfSigned);
         }
 
-        let time = u64::try_from(now)
-            .map(|now| UnixTime::since_unix_epoch(Duration::from_secs(now)))
-            .map_err(|_| X509Error::InvalidTime(now))?;
         let anchors = self
             .anchors
             .iter()
@@ -346,6 +447,7 @@ impl fmt::Debug for X509Resolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("X509Resolver")
             .field("anchors", &self.anchors.len())
+            .field("pinned", &self.pinned.len())
             .finish()
     }
 }
@@ -425,6 +527,19 @@ fn anchor_validity<'a, 'b>(
         }
     }
     Err(error)
+}
+
+/// The certificates of `pem`, a concatenation of `-----BEGIN CERTIFICATE-----` blocks,
+/// DER-encoded; at least one.
+fn certificates_in_pem(pem: &str) -> Result<Vec<Vec<u8>>, X509Error> {
+    let certificates = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .map(|certificate| certificate.map(|certificate| certificate.to_vec()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| X509Error::InvalidPem(e.to_string()))?;
+    if certificates.is_empty() {
+        return Err(X509Error::InvalidPem("no certificate".to_owned()));
+    }
+    Ok(certificates)
 }
 
 /// Why a certificate valid from `not_before` to `not_after`, both inclusive and in seconds
@@ -1134,7 +1249,8 @@ pub enum X509Error {
     /// A certificate does not decode.
     #[error("certificate {index} is invalid: {source}")]
     InvalidCertificate {
-        /// The index of the certificate in the chain, or among the trust anchors.
+        /// The index of the certificate in the chain, among the trust anchors, or among the
+        /// pinned certificates.
         index: usize,
         /// Why it does not decode.
         #[source]
@@ -1144,15 +1260,16 @@ pub enum X509Error {
     #[error("invalid PEM: {0}")]
     InvalidPem(String),
     /// The first certificate is self-signed (RFC 5280 §3.2): its subject is its issuer, and
-    /// its signature verifies with its own key. HAIP forbids it, and a certificate is not a
-    /// trust anchor because a token carries it.
+    /// its signature verifies with its own key, and it is not pinned. HAIP forbids it, and a
+    /// certificate is not a trust anchor because a token carries it.
     #[error("the signing certificate is self-signed")]
     SelfSigned,
     /// The validation time is before the Unix epoch.
     #[error("the validation time {0} is before 1970")]
     InvalidTime(i64),
     /// No path from the first certificate to a trust anchor validates: an unknown issuer, a
-    /// wrong signature, an expired certificate, a CA constraint. The source says which.
+    /// wrong signature, an expired certificate, a CA constraint. The source says which. For
+    /// a pinned first certificate, it is outside its validity period.
     #[error("the certificate chain does not validate: {0}")]
     PathValidation(#[source] Box<dyn Error + Send + Sync>),
     /// A trust anchor is not a CA certificate, or its `keyUsage` lacks `keyCertSign`.
@@ -1169,6 +1286,32 @@ pub enum X509Error {
     TrustAnchorKeyUsage {
         /// The index of the anchor among those given.
         index: usize,
+    },
+    /// A pinned certificate is a CA certificate: its `basicConstraints` say `cA`.
+    #[error("pinned certificate {index} is a CA certificate")]
+    PinnedCa {
+        /// The index of the certificate among those given.
+        index: usize,
+    },
+    /// A pinned certificate has a `keyUsage` extension that does not allow signing a token,
+    /// as [`KeyUsage`](Self::KeyUsage) has it for the first certificate of a chain.
+    #[error("pinned certificate {index} has a key usage that does not allow signing a token")]
+    PinnedKeyUsage {
+        /// The index of the certificate among those given.
+        index: usize,
+    },
+    /// A pinned certificate's key is of a kind no JWS algorithm of this crate uses, or does
+    /// not decode: the source is the [`UnsupportedKey`](Self::UnsupportedKey) or
+    /// [`InvalidKey`](Self::InvalidKey) the first certificate of a chain would have.
+    #[error(
+        "pinned certificate {index} has a key that is unsupported or does not decode: {source}"
+    )]
+    PinnedKey {
+        /// The index of the certificate among those given.
+        index: usize,
+        /// Why the key is refused.
+        #[source]
+        source: Box<X509Error>,
     },
     /// The first certificate has a `keyUsage` extension that does not allow signing a token:
     /// it has neither `digitalSignature` nor `nonRepudiation`, or asserts `keyCertSign`, or
