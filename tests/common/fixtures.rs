@@ -1,8 +1,8 @@
 //! The parties, resolvers and instants the credential tests share: an issuer of the RFC 8037
 //! key behind `did:key` and a holder of the RFC 7515 A.3 key behind `did:jwk`.
 
-#[cfg(feature = "vc")]
-use chrono::{DateTime, TimeZone as _, Utc};
+use std::sync::{Arc, Mutex};
+
 use identity_kit::did::{Did, DidUrl};
 use identity_kit::jose::Jwk;
 #[cfg(feature = "did-jwk")]
@@ -12,6 +12,8 @@ use identity_kit::methods::DidKey;
 #[cfg(all(feature = "did-key", feature = "did-jwk"))]
 use identity_kit::resolver::Resolver;
 use identity_kit::resolver::{KeyReference, KeyResolutionError, KeyResolver, KeyRole};
+#[cfg(feature = "vc")]
+use identity_kit::vc::Timestamp;
 
 use super::{Ed25519Signer, Es256Signer};
 
@@ -84,20 +86,72 @@ impl<R: KeyResolver> KeyResolver for RefusingRole<R> {
     }
 }
 
+/// A key resolver that asks `inner` and records the role of every key it is asked for, so that
+/// a test can tell a token was refused without its key being looked for.
+pub(crate) struct RecordingRoles<R> {
+    inner: R,
+    asked: Arc<Mutex<Vec<KeyRole>>>,
+}
+
+/// The roles a [`RecordingRoles`] was asked for keys in, readable after the resolver has moved
+/// into a validator.
+#[derive(Clone, Default)]
+pub(crate) struct AskedRoles(Arc<Mutex<Vec<KeyRole>>>);
+
+impl AskedRoles {
+    /// The roles asked for so far, in order, forgotten after.
+    pub(crate) fn take(&self) -> Vec<KeyRole> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl<R> RecordingRoles<R> {
+    pub(crate) fn new(inner: R) -> (Self, AskedRoles) {
+        let asked = AskedRoles::default();
+        let resolver = Self {
+            inner,
+            asked: Arc::clone(&asked.0),
+        };
+        (resolver, asked)
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: KeyResolver> KeyResolver for RecordingRoles<R> {
+    async fn resolve_key(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.asked.lock().unwrap().push(role);
+        self.inner.resolve_key(key, role).await
+    }
+
+    async fn resolve_key_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<Jwk, KeyResolutionError> {
+        self.asked.lock().unwrap().push(role);
+        self.inner.resolve_key_at(key, role, now).await
+    }
+}
+
 /// A validation time inside [`issued_at`] to [`expires_at`].
 #[cfg(feature = "vc")]
-pub(crate) fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap()
+pub(crate) fn now() -> Timestamp {
+    "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap()
 }
 
 /// The `iat` of RFC 9901's examples.
 #[cfg(feature = "vc")]
-pub(crate) fn issued_at() -> DateTime<Utc> {
-    Utc.timestamp_opt(1_683_000_000, 0).unwrap()
+pub(crate) fn issued_at() -> Timestamp {
+    Timestamp::from_unix_seconds(1_683_000_000).unwrap()
 }
 
 /// The `exp` of RFC 9901's examples.
 #[cfg(feature = "vc")]
-pub(crate) fn expires_at() -> DateTime<Utc> {
-    Utc.timestamp_opt(1_883_000_000, 0).unwrap()
+pub(crate) fn expires_at() -> Timestamp {
+    Timestamp::from_unix_seconds(1_883_000_000).unwrap()
 }

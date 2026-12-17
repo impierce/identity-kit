@@ -1,0 +1,19 @@
+{
+  "payload": "eyJ2Y3QiOiJodHRwczovL2NyZWRlbnRpYWxzLmV4YW1wbGUuY29tL2lkZW50aXR5X2NyZWRlbnRpYWwiLCJpc3MiOiJkaWQ6d2ViOmlzc3Vlci5leGFtcGxlIiwiaWF0IjoxNzAwMDAwMDAwLCJjbmYiOnsiandrIjp7Imt0eSI6Ik9LUCIsImNydiI6IkVkMjU1MTkiLCJ4IjoiNmtwc1ktS2NVZ3EtOVZCN0V5N0YtWlZIZHE2LXZudVNRaDdxYVJSRzBpdyJ9fSwiX3NkIjpbIjM0N0YteWRCRFF1bzdyNndlaUoyUjVScVdIN3AxRFYtYTQyYUk3VDhHaTgiLCJIUEN4SGpYU3BUVUIzS240dmpVRU02ZzlpZGp3YnhaajlKMkRDaTUxUExZIl0sIl9zZF9hbGciOiJzaGEtMjU2In0",
+  "signatures": [
+    {
+      "protected": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImRjK3NkLWp3dCIsImtpZCI6ImRpZDp3ZWI6aXNzdWVyLmV4YW1wbGUjZXMyNTYifQ",
+      "header": {
+        "disclosures": [
+          "WyJVQmNEc2JGdnFRTnVpMFlnLTZZX29RIiwiZ2l2ZW5fbmFtZSIsIkVyaWthIl0",
+          "WyJyLWUzR1Y2YW1ZbkpxLXRSNU5hT0dRIiwiZmFtaWx5X25hbWUiLCJNdXN0ZXJtYW5uIl0"
+        ]
+      },
+      "signature": "ZtCBns1RvqdmEmRpYTeyAcPwbuVSqeoSzYErDQHwGY7rTQyzQDyde1I9R9xVw1uq5Cv_2381nZHVLr3SBCoDUA"
+    },
+    {
+      "protected": "eyJhbGciOiJFZERTQSIsInR5cCI6ImRjK3NkLWp3dCIsImtpZCI6ImRpZDp3ZWI6aXNzdWVyLmV4YW1wbGUjZWRkc2EifQ",
+      "signature": "Ll4uDZcDSHbI4md7mzWjXxC9RScYsCBi7X13KlR4uDX3FUmJHW_yCYd4Dh-bkk0GP97O9Yr-227_jqRvI3fUAA"
+    }
+  ]
+}

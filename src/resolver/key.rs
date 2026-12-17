@@ -11,8 +11,9 @@ use url::Url;
 
 use super::dereference::{public_key, verification_method_in};
 use super::{DereferenceError, Resolver};
+use crate::cause::quoted;
 use crate::did::{Did, DidDocument, DidError, DidUrl, VerificationRelationship};
-use crate::jose::{CompactJws, Jwk, base64url};
+use crate::jose::{CompactJws, Jwk, JwsHeader, base64url};
 
 /// Where a token says the key that signed it is (ADR 0006).
 ///
@@ -122,7 +123,22 @@ impl KeyReference {
     ///
     /// As [`from_jws`](Self::from_jws), when no parameter makes a reference.
     pub fn candidates(jws: &CompactJws, iss: Option<&str>) -> Result<Vec<Self>, KeyReferenceError> {
-        let header = jws.header();
+        Self::header_candidates(jws.header(), iss)
+    }
+
+    /// [`candidates`](Self::candidates) for a JOSE Header that is not the header of a compact
+    /// JWS: the protected header of a signature in the JWS JSON Serialization, say, which
+    /// [`JsonSignature::decode`](crate::jose::JsonSignature::decode) gives as the header of
+    /// the compact JWS that signature secures. A parameter of an unprotected header is not
+    /// signed; whoever passes one here decides what it may name.
+    ///
+    /// # Errors
+    ///
+    /// As [`candidates`](Self::candidates).
+    pub fn header_candidates(
+        header: &JwsHeader,
+        iss: Option<&str>,
+    ) -> Result<Vec<Self>, KeyReferenceError> {
         let mut candidates = Vec::new();
         let (mut kid_error, mut error) = (None, None);
         let mut key_set = None;
@@ -298,6 +314,24 @@ fn did_url(url: DidUrl) -> Result<KeyReference, KeyReferenceError> {
     Ok(KeyReference::DidUrl(url))
 }
 
+/// The first certificate of the `x5c` of `header` and the URL of its `jku`, each when it
+/// makes a reference ([`KeyReference::header_candidates`]): an `x5c` that is no chain, or a
+/// `jku` that is no URL, names no key.
+#[cfg(feature = "sd-jwt")]
+pub(crate) fn header_leaf_and_key_set(header: &JwsHeader) -> (Option<Vec<u8>>, Option<Url>) {
+    let leaf = header
+        .additional
+        .get("x5c")
+        .and_then(|x5c| x5c_chain(x5c).ok())
+        .and_then(|chain| chain.into_iter().next());
+    let key_set = header
+        .additional
+        .get("jku")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|jku| parse_url("jku", jku).ok());
+    (leaf, key_set)
+}
+
 /// The certificates of an `x5c` header: an array of standard base64 DER (RFC 7515 §4.1.6).
 fn x5c_chain(x5c: &serde_json::Value) -> Result<Vec<Vec<u8>>, KeyReferenceError> {
     let invalid = |reason: &str| KeyReferenceError::InvalidX5c(reason.to_owned());
@@ -355,10 +389,10 @@ pub enum KeyReferenceError {
     #[error("the token names no key: no `kid`, `jwk`, `x5c` or `jku`")]
     Missing,
     /// The `kid` is a `#fragment` and `iss` is not a DID to resolve it against.
-    #[error("`kid` {0:?} is relative and `iss` is not a DID")]
+    #[error("`kid` {} is relative and `iss` is not a DID", quoted(.0))]
     RelativeKidWithoutIssuer(String),
     /// The `kid` is neither a DID URL nor anything else the token resolves it with.
-    #[error("`kid` {kid:?} is not a DID URL: {source}")]
+    #[error("`kid` {} is not a DID URL: {source}", quoted(.kid))]
     InvalidKid {
         /// The `kid`.
         kid: String,
@@ -440,10 +474,11 @@ pub trait KeyResolver: Send + Sync {
     /// The public key `key` names, usable in `role` at `now`, the validation time in seconds
     /// since the Unix epoch.
     ///
-    /// The validators call this method, with the time they validate at. The default ignores
-    /// the time and calls [`resolve_key`](Self::resolve_key), which is right for a key that
-    /// does not depend on it; a resolver whose answer does, such as `X509Resolver` with the
-    /// validity periods of certificates, implements it.
+    /// The validators call this method, with the time they validate at, through
+    /// [`resolve_key_and_path_at`](Self::resolve_key_and_path_at), whose default calls it. The
+    /// default ignores the time and calls [`resolve_key`](Self::resolve_key), which is right
+    /// for a key that does not depend on it; a resolver whose answer does, such as
+    /// `X509Resolver` with the validity periods of certificates, implements it.
     ///
     /// A resolver that wraps another one (a cache, a filter, a logger) must implement this
     /// method too and forward it: left to the default, it would answer for the current time
@@ -462,6 +497,119 @@ pub trait KeyResolver: Send + Sync {
         let _ = now;
         self.resolve_key(key, role).await
     }
+
+    /// [`resolve_key_at`](Self::resolve_key_at), with the [`IssuerPath`] the key was resolved
+    /// along when `key` is a certificate chain: the CAs that certify its first certificate,
+    /// by name, and the trust anchor the path ends at. The key comes without a path for any
+    /// other reference, and from a resolver that validates no chains, which the default is:
+    /// it answers [`resolve_key_at`](Self::resolve_key_at) without one.
+    ///
+    /// A name is unique only among the certificates of one CA (RFC 5280 §4.1.2.6): two CAs
+    /// can give one name to two parties, and two parent CAs one name to two CAs. A validator
+    /// that compares the subjects of two chains, such as the SD-JWT VC validator for the
+    /// signatures of an SD-JWT that names no issuer, compares their issuer paths too; a key
+    /// without one it takes to be another party's.
+    ///
+    /// The key and its path come from one resolution, so the path is that of the key the
+    /// validator verifies, whatever a later call would answer (once a trust list has changed,
+    /// say). The validators call this method, not [`resolve_key_at`](Self::resolve_key_at).
+    ///
+    /// `X509Resolver` (feature `x509`) answers with the path for the chains it resolves. A
+    /// resolver that wraps another one forwards this method as it does
+    /// [`resolve_key_at`](Self::resolve_key_at), with the same checks: left to the default,
+    /// its keys would come without a path.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve_key`](Self::resolve_key).
+    async fn resolve_key_and_path_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        self.resolve_key_at(key, role, now)
+            .await
+            .map(ResolvedKey::new)
+    }
+}
+
+/// A key a [`KeyResolver`] resolved, with the [`IssuerPath`] it was resolved along, if any
+/// ([`KeyResolver::resolve_key_and_path_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKey {
+    key: Jwk,
+    issuer_path: Option<IssuerPath>,
+}
+
+impl ResolvedKey {
+    /// `key`, without an issuer path.
+    pub fn new(key: Jwk) -> Self {
+        Self {
+            key,
+            issuer_path: None,
+        }
+    }
+
+    /// The key, resolved along `issuer_path`.
+    #[must_use]
+    pub fn with_issuer_path(mut self, issuer_path: IssuerPath) -> Self {
+        self.issuer_path = Some(issuer_path);
+        self
+    }
+
+    /// The key.
+    pub fn key(&self) -> &Jwk {
+        &self.key
+    }
+
+    /// The path the key was resolved along; `None` for a key that did not come from a
+    /// certificate chain, or from a resolver that names no paths.
+    pub fn issuer_path(&self) -> Option<&IssuerPath> {
+        self.issuer_path.as_ref()
+    }
+
+    /// The key and its issuer path.
+    pub fn into_parts(self) -> (Jwk, Option<IssuerPath>) {
+        (self.key, self.issuer_path)
+    }
+}
+
+/// The path a certificate chain validated along, above its first certificate
+/// ([`KeyResolver::resolve_key_and_path_at`]): the names of the CAs that certify that
+/// certificate, up to the trust anchor, and the trust anchor.
+///
+/// Two certificates of one subject name have one subject when their issuer paths are equal:
+/// every CA on the way is named as on the other path, under one trust anchor. The names, not
+/// the keys, identify the CAs, so a CA that renews its key under its name (CA key rollover)
+/// is the same CA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuerPath {
+    intermediates: Vec<Vec<u8>>,
+    anchor: Vec<u8>,
+}
+
+impl IssuerPath {
+    /// The path through the intermediate CAs `intermediates`, the DER-encoded subject names of
+    /// their certificates from the one that issued the first certificate upwards, to `anchor`,
+    /// the DER-encoded certificate of the trust anchor.
+    pub fn new(intermediates: Vec<Vec<u8>>, anchor: Vec<u8>) -> Self {
+        Self {
+            intermediates,
+            anchor,
+        }
+    }
+
+    /// The DER-encoded subject names of the intermediate CAs, from the one that issued the
+    /// first certificate upwards; empty when the trust anchor issued it.
+    pub fn intermediates(&self) -> &[Vec<u8>] {
+        &self.intermediates
+    }
+
+    /// The trust anchor the path ends at, DER-encoded.
+    pub fn anchor(&self) -> &[u8] {
+        &self.anchor
+    }
 }
 
 /// The key of `jws`, `iss` being the issuer its claims name, for `role` at `now`: the first of
@@ -478,9 +626,25 @@ pub(crate) async fn resolve_jws_key<R: KeyResolver + ?Sized>(
     role: KeyRole,
     now: i64,
 ) -> Result<(KeyReference, Jwk), JwsKeyError> {
+    let (reference, key) = resolve_header_key(resolver, jws.header(), iss, role, now).await?;
+    Ok((reference, key.into_parts().0))
+}
+
+/// [`resolve_jws_key`] for a JOSE Header ([`KeyReference::header_candidates`]), with the
+/// issuer path of the key ([`KeyResolver::resolve_key_and_path_at`]).
+pub(crate) async fn resolve_header_key<R: KeyResolver + ?Sized>(
+    resolver: &R,
+    header: &JwsHeader,
+    iss: Option<&str>,
+    role: KeyRole,
+    now: i64,
+) -> Result<(KeyReference, ResolvedKey), JwsKeyError> {
     let mut unsupported = None;
-    for reference in KeyReference::candidates(jws, iss).map_err(JwsKeyError::Reference)? {
-        match resolver.resolve_key_at(&reference, role, now).await {
+    for reference in KeyReference::header_candidates(header, iss).map_err(JwsKeyError::Reference)? {
+        match resolver
+            .resolve_key_and_path_at(&reference, role, now)
+            .await
+        {
             Ok(key) => return Ok((reference, key)),
             Err(source) if source.is_unsupported() => {
                 unsupported.get_or_insert(JwsKeyError::Resolution {
@@ -538,6 +702,15 @@ macro_rules! forward_key_resolver {
                 now: i64,
             ) -> Result<Jwk, KeyResolutionError> {
                 (**self).resolve_key_at(key, role, now).await
+            }
+
+            async fn resolve_key_and_path_at(
+                &self,
+                key: &KeyReference,
+                role: KeyRole,
+                now: i64,
+            ) -> Result<ResolvedKey, KeyResolutionError> {
+                (**self).resolve_key_and_path_at(key, role, now).await
             }
         }
     )*};
@@ -792,6 +965,24 @@ impl KeyResolver for CompositeKeyResolver {
     ) -> Result<Jwk, KeyResolutionError> {
         for resolver in &self.resolvers {
             match resolver.resolve_key_at(key, role, now).await {
+                Err(KeyResolutionError::Unsupported(_)) => {}
+                answer => return answer,
+            }
+        }
+        Err(KeyResolutionError::unsupported(key))
+    }
+
+    /// The answer of the first resolver that does not find `key` unsupported, as
+    /// [`resolve_key_at`](KeyResolver::resolve_key_at): its key, with the path it names for
+    /// it, or none.
+    async fn resolve_key_and_path_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        for resolver in &self.resolvers {
+            match resolver.resolve_key_and_path_at(key, role, now).await {
                 Err(KeyResolutionError::Unsupported(_)) => {}
                 answer => return answer,
             }

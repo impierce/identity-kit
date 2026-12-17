@@ -2,7 +2,7 @@
 
 use url::Url;
 
-use crate::jose::{DefaultVerifier, JwsVerifier};
+use crate::jose::{AcceptedAlgorithms, DefaultVerifier, JwsVerifier};
 use crate::methods::web::{HttpClient, HttpResponse, fetchable};
 use crate::resolver::{JwsKeyError, KeyReference, KeyResolver, KeyRole, resolve_jws_key};
 use crate::vc::Jwt;
@@ -30,6 +30,14 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// most for a token without `iss` under a chain: any certificate under the resolver's trust
 /// anchors signs it, so give the check trust anchors that certify status list issuers only.
 ///
+/// The check accepts a token signed in any algorithm unless it is given a list
+/// ([`with_accepted_algorithms`](Self::with_accepted_algorithms)); a token signed in another
+/// one fails with [`StatusError::DisallowedAlgorithm`] once its header is decoded: its list is
+/// not decompressed, its key not resolved and its signature not verified. The list is the
+/// check's own: the status list token is signed by the Status Issuer, whose key and algorithm
+/// need not be those of the issuer of the credential, and the `accepted_algorithms` of the
+/// options a credential is validated with do not reach it.
+///
 /// # Fetching
 ///
 /// Every request asks for `application/statuslist+jwt` ([`StatusListToken::MEDIA_TYPE`])
@@ -53,6 +61,7 @@ pub struct StatusListCheck<C, R, V = DefaultVerifier> {
     client: C,
     resolver: R,
     verifier: V,
+    accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl<C, R, V> StatusListCheck<C, R, V> {
@@ -68,7 +77,25 @@ impl<C: HttpClient, R: KeyResolver, V: JwsVerifier> StatusListCheck<C, R, V> {
             client,
             resolver,
             verifier,
+            accepted_algorithms: AcceptedAlgorithms::any(),
         }
+    }
+
+    /// This check accepting a status list token signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the status list token
+    /// alone, not the credential whose status is asked for.
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
+
+    /// The algorithms a status list token may be signed in; every algorithm unless
+    /// [`with_accepted_algorithms`](Self::with_accepted_algorithms) set a list.
+    pub const fn accepted_algorithms(&self) -> &AcceptedAlgorithms {
+        &self.accepted_algorithms
     }
 
     /// The response for `uri`, following redirects as the type documentation describes.
@@ -147,15 +174,22 @@ impl<C: HttpClient, R: KeyResolver, V: JwsVerifier> StatusListCheck<C, R, V> {
             .map_err(|e| invalid("the body is not UTF-8", Some(Box::new(e))))?;
         let not_a_token = |e: BoxError| invalid("not a status list token", Some(e));
         let jwt = Jwt::new(body.trim()).map_err(|e| not_a_token(Box::new(e)))?;
-        let (_, token) = StatusListToken::decode(&jwt).map_err(|e| not_a_token(Box::new(e)))?;
         let jws = jwt.decode().map_err(|e| not_a_token(Box::new(e)))?;
+        // On the header alone: the payload, with the compressed list in it, is decoded after.
+        if !self.accepted_algorithms.accepts(jws.alg()) {
+            return Err(StatusError::DisallowedAlgorithm {
+                uri: uri.to_owned(),
+                algorithm: jws.alg(),
+            });
+        }
+        let (_, token) = StatusListToken::decode(&jwt).map_err(|e| not_a_token(Box::new(e)))?;
         let iss = token.additional.get("iss").and_then(|iss| iss.as_str());
         let (reference, key) = resolve_jws_key(
             &self.resolver,
             &jws,
             iss,
             KeyRole::Issuer,
-            time.now().timestamp(),
+            time.now().unix_seconds(),
         )
         .await
         .map_err(|error| match error {
@@ -252,6 +286,7 @@ impl<C: core::fmt::Debug, R: core::fmt::Debug, V: core::fmt::Debug> core::fmt::D
             .field("client", &self.client)
             .field("resolver", &self.resolver)
             .field("verifier", &self.verifier)
+            .field("accepted_algorithms", &self.accepted_algorithms)
             .finish()
     }
 }

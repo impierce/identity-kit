@@ -606,6 +606,21 @@ fn rfc_7517_keys_validate() {
     }
 }
 
+#[test]
+fn rfc_9964_key_validates() {
+    let validator = Validator::of("Jwk");
+
+    validator.accepts(include_str!("vectors/rfc9964/ml_dsa_44_jwk.json"));
+}
+
+/// `pub` and `priv` are described members, not free-form extensions.
+#[test]
+fn an_akp_key_with_a_non_string_pub_is_rejected() {
+    let validator = Validator::of("Jwk");
+
+    validator.rejects(&json!({ "kty": "AKP", "alg": "ML-DSA-44", "pub": 1 }));
+}
+
 // ---------------------------------------------------------------------------------------------
 // DIF Well Known DID Configuration
 // ---------------------------------------------------------------------------------------------

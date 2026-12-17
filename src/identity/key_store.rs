@@ -20,6 +20,14 @@ use crate::resolver::DidProducer;
 /// method as the `kid`. A DID that no registered producer can make, such as a `did:web` whose
 /// producer needs an origin, is bound with [`bind_did_url`](Self::bind_did_url).
 ///
+/// The key it publishes, to a producer and from [`public_jwk`](Identity::public_jwk), is the
+/// key's required members, the `alg` the store gives and the RFC 7638 thumbprint as `kid`. A
+/// store's own `kid` is its key id (a label, a cloud key ARN), which a `did:jwk` would make
+/// public and which would give the key another DID in another store, so stores that give the
+/// key the same `alg` give it the same `did:jwk`. The shipped stores give an unlabelled key its
+/// thumbprint as key id, so its `did:jwk` is the one the store's key gives, unless that key
+/// also carries `use`, `key_ops` or another optional member, which the published key drops.
+///
 /// # Key generation is opt-in
 ///
 /// By default an unbound pair is an error, so that a production deployment never mints keys
@@ -68,6 +76,8 @@ pub struct KeyStoreIdentity {
 struct Binding {
     kind: IdentityKind,
     signer: KeySigner<Arc<dyn KeyStore>>,
+    /// The public key as this identity publishes it ([`published`]).
+    public: Jwk,
     identifier: Identifier,
     kid: Option<String>,
 }
@@ -153,11 +163,13 @@ impl KeyStoreIdentity {
             _ => return Err(IdentityError::UnsupportedKind(kind)),
         }
         let signer = self.signer_for(alg, key).await?;
+        let public = published(signer.public_jwk())?;
         let identifier = Identifier::Did(url.did().clone());
         self.insert(
             Binding {
                 kind,
                 signer,
+                public,
                 identifier: identifier.clone(),
                 kid: Some(url.to_string()),
             },
@@ -217,10 +229,10 @@ impl KeyStoreIdentity {
             IdentityKind::JwkThumbprint => None,
         };
         let signer = self.signer_for(alg, key).await?;
-        let public = signer.public_jwk().public();
+        let public = published(signer.public_jwk())?;
         let (identifier, kid) = match (&kind, producer) {
             (IdentityKind::Did(method), Some(producer)) => {
-                let document = producer.produce(&[public], ()).await?;
+                let document = producer.produce(std::slice::from_ref(&public), ()).await?;
                 if !method.matches(&document.id) {
                     return Err(IdentityError::UnsupportedKind(kind));
                 }
@@ -236,9 +248,21 @@ impl KeyStoreIdentity {
         Ok(Binding {
             kind,
             signer,
+            public,
             identifier,
             kid,
         })
+    }
+
+    /// Whether `kind` can take a key of `key_type`: a thumbprint takes any, a DID kind what its
+    /// registered producer doesn't always refuse.
+    fn accepts(&self, kind: &IdentityKind, key_type: KeyType) -> bool {
+        match kind {
+            IdentityKind::Did(method) => self
+                .producer(method)
+                .is_some_and(|producer| producer.capabilities().accepts(key_type)),
+            IdentityKind::JwkThumbprint => true,
+        }
     }
 
     /// The registered producer for the method of `method`.
@@ -270,9 +294,14 @@ impl KeyStoreIdentity {
             return Err(IdentityError::UnsupportedKind(kind.clone()));
         }
         let capabilities = self.store.capabilities();
-        let Some(key_type) = key_type_for(alg).filter(|_| capabilities.supports(alg)) else {
+        let Some(key_type) = KeyType::for_algorithm(alg).filter(|_| capabilities.supports(alg))
+        else {
             return Err(IdentityError::UnsupportedAlgorithm(alg));
         };
+        // Refused before generating, so no key is made only to be discarded.
+        if !self.accepts(kind, key_type) {
+            return Err(IdentityError::UnsupportedAlgorithm(alg));
+        }
         if !capabilities.can_generate {
             return Err(KeyStoreError::Unsupported("generate").into());
         }
@@ -335,18 +364,6 @@ impl KeyStoreIdentity {
     }
 }
 
-/// The key type generated for `alg`: `None` for ES384, which no [`KeyType`] of this crate is,
-/// and the 2048-bit key for the RSA algorithms.
-fn key_type_for(alg: JwsAlgorithm) -> Option<KeyType> {
-    match alg {
-        JwsAlgorithm::EdDSA => Some(KeyType::Ed25519),
-        JwsAlgorithm::ES256 => Some(KeyType::P256),
-        JwsAlgorithm::ES256K => Some(KeyType::Secp256k1),
-        JwsAlgorithm::RS256 | JwsAlgorithm::PS256 => Some(KeyType::Rsa2048),
-        JwsAlgorithm::ES384 => None,
-    }
-}
-
 impl fmt::Debug for KeyStoreIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let producers: Vec<&str> = self
@@ -366,8 +383,11 @@ impl fmt::Debug for KeyStoreIdentity {
 impl Identity for KeyStoreIdentity {
     /// The bound pairs, then, when key generation is on and the store can generate, every pair
     /// of a registered producer's method or the thumbprint with an algorithm the store
-    /// generates keys for. A generated pair can still fail when the producer refuses the key
-    /// type.
+    /// generates keys for, leaving out the [key types the producer always refuses]: no ML-DSA
+    /// with `did:key` or `did:jwk`. A generated pair can still fail when the producer refuses
+    /// the particular key.
+    ///
+    /// [key types the producer always refuses]: crate::resolver::MethodCapabilities::refused_key_types
     fn capabilities(&self) -> Vec<(IdentityKind, JwsAlgorithm)> {
         let mut pairs: Vec<(IdentityKind, JwsAlgorithm)> = self
             .read()
@@ -384,7 +404,10 @@ impl Identity for KeyStoreIdentity {
                 .chain([IdentityKind::JwkThumbprint]);
             for kind in kinds {
                 for &alg in &capabilities.algorithms {
-                    if key_type_for(alg).is_some() && !pairs.contains(&(kind.clone(), alg)) {
+                    if KeyType::for_algorithm(alg)
+                        .is_some_and(|key_type| self.accepts(&kind, key_type))
+                        && !pairs.contains(&(kind.clone(), alg))
+                    {
                         pairs.push((kind.clone(), alg));
                     }
                 }
@@ -406,7 +429,7 @@ impl Identity for KeyStoreIdentity {
         kind: &IdentityKind,
         alg: JwsAlgorithm,
     ) -> Result<Jwk, IdentityError> {
-        Ok(self.binding(kind, alg).await?.signer.public_jwk().public())
+        Ok(self.binding(kind, alg).await?.public)
     }
 
     async fn signer(
@@ -420,6 +443,27 @@ impl Identity for KeyStoreIdentity {
             kid: binding.kid,
         }))
     }
+}
+
+/// The public key as an identity publishes it, in a DID it derives and from
+/// [`Identity::public_jwk`]: the members its RFC 7638 thumbprint covers, the `alg` the store
+/// gives, and the thumbprint as `kid`.
+///
+/// A store's `kid` is its own key id (a label, a PKCS #11 object name, a cloud key ARN), which
+/// a `did:jwk` would publish and which changes when the key moves to another store. The
+/// thumbprint follows from the key and is what the shipped stores give a key without a label,
+/// so the `did:jwk` of such a key is the one it had before, unless its JWK also carried `use`,
+/// `key_ops` or another optional member. Stores that give the key the same `alg` give it the
+/// same `did:jwk`.
+fn published(jwk: &Jwk) -> Result<Jwk, IdentityError> {
+    let thumbprint = jwk.thumbprint_sha256()?;
+    let required: Jwk = serde_json::from_str(&jwk.thumbprint_input()?)
+        .expect("the thumbprint input is a JSON object of string members");
+    let required = required.with_kid(thumbprint);
+    Ok(match jwk.alg() {
+        Some(alg) => required.with_alg(alg),
+        None => required,
+    })
 }
 
 /// A [`KeySigner`] whose [`Signer::kid`] is the verification method of a DID, or `None` for a

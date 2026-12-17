@@ -100,12 +100,12 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 
-use chrono::{DateTime, Utc};
+use crate::vc::Timestamp;
 use url::Url;
 
 use crate::cause::cause;
 use crate::did::{Did, DidDocument, DidUrl, ResolutionError, Service, ServiceEndpoint, Uri};
-use crate::jose::{DefaultVerifier, JwsError, JwsHeader, JwsVerifier, Signer};
+use crate::jose::{AcceptedAlgorithms, DefaultVerifier, JwsError, JwsHeader, JwsVerifier, Signer};
 use crate::methods::web::{HttpClient, HttpError, fetchable};
 use crate::resolver::Resolver;
 use crate::vc::presentation::Presentation;
@@ -276,15 +276,15 @@ fn invalid_url(service: &Service, uri: &Uri, error: url::ParseError) -> LinkedPr
 ///
 /// ```
 /// # #![allow(deprecated)]
-/// use chrono::{TimeZone as _, Utc};
+/// use identity_kit::vc::Timestamp;
 /// use identity_kit::did::{Did, Uri};
 /// use identity_kit::linked_vp::LinkedPresentationBuilder;
 ///
 /// let holder = Did::parse("did:example:123")?;
 /// let claims = LinkedPresentationBuilder::new(holder)
 ///     .with_id(Uri::parse("https://bar.example.com/verifiable-presentation.jwt")?)
-///     .with_issued_at(Utc.with_ymd_and_hms(2024, 2, 8, 17, 38, 46).unwrap())
-///     .with_expiration(Utc.with_ymd_and_hms(2029, 2, 8, 17, 38, 46).unwrap())
+///     .with_issued_at("2024-02-08T17:38:46Z".parse::<Timestamp>()?)
+///     .with_expiration("2029-02-08T17:38:46Z".parse::<Timestamp>()?)
 ///     .jwt_claims()?;
 /// assert_eq!(claims.iss.as_deref(), Some("did:example:123"));
 /// assert_eq!(claims.sub, claims.iss);
@@ -306,20 +306,24 @@ pub struct LinkedPresentationBuilder {
     /// The credential JWTs.
     pub credentials: Vec<Jwt>,
     /// `iat` and `nbf`.
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
     /// `exp`, if the presentation expires.
-    pub expiration: Option<DateTime<Utc>>,
+    pub expiration: Option<Timestamp>,
 }
 
 #[expect(deprecated, reason = "the VCDM 1.1 builder's own implementation")]
 impl LinkedPresentationBuilder {
     /// A presentation by `holder` of no credentials, issued now, without `id` or expiration.
+    ///
+    /// # Panics
+    ///
+    /// When the system clock is set after year 9999, as [`Timestamp::now`].
     pub fn new(holder: Did) -> Self {
         Self {
             holder,
             id: None,
             credentials: Vec::new(),
-            issued_at: Utc::now(),
+            issued_at: Timestamp::now(),
             expiration: None,
         }
     }
@@ -340,7 +344,7 @@ impl LinkedPresentationBuilder {
 
     /// This presentation issued at `issued_at`.
     #[must_use]
-    pub fn with_issued_at(mut self, issued_at: DateTime<Utc>) -> Self {
+    pub fn with_issued_at(mut self, issued_at: Timestamp) -> Self {
         self.issued_at = issued_at;
         self
     }
@@ -348,7 +352,7 @@ impl LinkedPresentationBuilder {
     /// This presentation expiring at `expiration`, which the specification recommends to limit
     /// how long a published presentation stays valid.
     #[must_use]
-    pub fn with_expiration(mut self, expiration: DateTime<Utc>) -> Self {
+    pub fn with_expiration(mut self, expiration: Timestamp) -> Self {
         self.expiration = Some(expiration);
         self
     }
@@ -425,15 +429,15 @@ impl LinkedPresentationBuilder {
 /// # Examples
 ///
 /// ```
-/// use chrono::{TimeZone as _, Utc};
+/// use identity_kit::vc::Timestamp;
 /// use identity_kit::did::{Did, Uri};
 /// use identity_kit::linked_vp::LinkedPresentationV2Builder;
 ///
 /// let holder = Did::parse("did:example:123")?;
 /// let claims = LinkedPresentationV2Builder::new(holder)
 ///     .with_id(Uri::parse("https://bar.example.com/verifiable-presentation.jwt")?)
-///     .with_issued_at(Utc.with_ymd_and_hms(2024, 2, 8, 17, 38, 46).unwrap())
-///     .with_expiration(Utc.with_ymd_and_hms(2029, 2, 8, 17, 38, 46).unwrap())
+///     .with_issued_at("2024-02-08T17:38:46Z".parse::<Timestamp>()?)
+///     .with_expiration("2029-02-08T17:38:46Z".parse::<Timestamp>()?)
 ///     .jwt_claims();
 /// assert_eq!(claims.iss.as_deref(), Some("did:example:123"));
 /// assert_eq!(claims.additional["holder"], "did:example:123");
@@ -453,19 +457,23 @@ pub struct LinkedPresentationV2Builder {
     /// The enveloped credentials.
     pub credentials: Vec<EnvelopedVc>,
     /// `iat` and `nbf`.
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
     /// `exp`, if the presentation expires.
-    pub expiration: Option<DateTime<Utc>>,
+    pub expiration: Option<Timestamp>,
 }
 
 impl LinkedPresentationV2Builder {
     /// A presentation by `holder` of no credentials, issued now, without `id` or expiration.
+    ///
+    /// # Panics
+    ///
+    /// When the system clock is set after year 9999, as [`Timestamp::now`].
     pub fn new(holder: Did) -> Self {
         Self {
             holder,
             id: None,
             credentials: Vec::new(),
-            issued_at: Utc::now(),
+            issued_at: Timestamp::now(),
             expiration: None,
         }
     }
@@ -486,7 +494,7 @@ impl LinkedPresentationV2Builder {
 
     /// This presentation issued at `issued_at`.
     #[must_use]
-    pub fn with_issued_at(mut self, issued_at: DateTime<Utc>) -> Self {
+    pub fn with_issued_at(mut self, issued_at: Timestamp) -> Self {
         self.issued_at = issued_at;
         self
     }
@@ -494,7 +502,7 @@ impl LinkedPresentationV2Builder {
     /// This presentation expiring at `expiration`, which the specification recommends to limit
     /// how long a published presentation stays valid.
     #[must_use]
-    pub fn with_expiration(mut self, expiration: DateTime<Utc>) -> Self {
+    pub fn with_expiration(mut self, expiration: Timestamp) -> Self {
         self.expiration = Some(expiration);
         self
     }
@@ -641,6 +649,14 @@ pub struct LinkedVpValidationOptions {
     pub subject_holder: SubjectHolderRelationship,
     /// Whether to stop at the first failing credential.
     pub fail_fast: FailFast,
+    /// The algorithms the presentation JWT may be signed in; every algorithm by default. The
+    /// list governs the signature of the presentation alone: the credentials are held to the
+    /// list of [`credentials`](Self::credentials), as in
+    /// [`PresentationValidationOptions::accepted_algorithms`], and a list set here and not
+    /// there leaves them unrestricted.
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials)
+    /// sets one list on both.
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl LinkedVpValidationOptions {
@@ -678,6 +694,37 @@ impl LinkedVpValidationOptions {
         self
     }
 
+    /// These options accepting a presentation JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the signature of the
+    /// presentation alone; the credentials have the list of
+    /// [`credentials`](Self::credentials).
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
+
+    /// These options with one list of accepted `algorithms` for the presentation JWT and for
+    /// every credential it carries: it sets
+    /// [`accepted_algorithms`](Self::accepted_algorithms) and the list of
+    /// [`credentials`](Self::credentials), each replaced, not added to.
+    ///
+    /// Call it after [`with_credentials`](Self::with_credentials), which replaces the options
+    /// this has set a list on. The token a status check fetches is not covered; its list is
+    /// the check's own.
+    #[must_use]
+    pub fn with_accepted_algorithms_for_presentation_and_credentials(
+        mut self,
+        algorithms: impl Into<AcceptedAlgorithms>,
+    ) -> Self {
+        let algorithms = algorithms.into();
+        self.credentials.accepted_algorithms = algorithms.clone();
+        self.accepted_algorithms = algorithms;
+        self
+    }
+
     /// The options of the underlying [`JwtPresentationValidator`]: no audience, no nonce, and
     /// [`PRESENTATION_TYP`] and [`CREDENTIAL_TYP`] accepted.
     pub fn presentation_options(&self) -> PresentationValidationOptions {
@@ -693,6 +740,7 @@ impl LinkedVpValidationOptions {
         options
             .additional_typ
             .extend(PRESENTATION_TYP.map(str::to_owned));
+        options.accepted_algorithms = self.accepted_algorithms.clone();
         options
     }
 }
@@ -897,6 +945,11 @@ impl<R: KeyResolver, V: JwsVerifier> LinkedVpValidator<R, V> {
     /// `did` before any key is resolved, so a presentation naming another DID never makes the
     /// resolver fetch that DID's document: a DID URL must be of `did`, a key by value must be
     /// the `did:jwk` of `did`, and a key set of an HTTPS issuer never belongs to a DID.
+    ///
+    /// These checks read the payload and come before the accepted algorithms of
+    /// [`LinkedVpValidationOptions::accepted_algorithms`]: a presentation of another DID in a
+    /// refused algorithm is reported as of another DID. In either case no key is resolved and
+    /// no signature verified.
     ///
     /// # Errors
     ///

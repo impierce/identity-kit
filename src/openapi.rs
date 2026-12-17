@@ -321,13 +321,13 @@ impl PartialSchema for Jwk {
         let base64url = |description: &str| string(description);
         ObjectBuilder::new()
             .description(Some(
-                "A JSON Web Key (RFC 7517 §4): the key type, the parameters of RFC 7518 §6 and \
-                 RFC 8037 §2 for that type, and the common members. Parameters are \
-                 base64url-encoded without padding.",
+                "A JSON Web Key (RFC 7517 §4): the key type, the parameters of RFC 7518 §6, \
+                 RFC 8037 §2 and RFC 9964 §3 for that type, and the common members. Parameters \
+                 are base64url-encoded without padding.",
             ))
             .property(
                 "kty",
-                string("The key type (RFC 7517 §4.1): `EC`, `OKP`, `RSA` or `oct`."),
+                string("The key type (RFC 7517 §4.1): `EC`, `OKP`, `RSA`, `AKP` or `oct`."),
             )
             .required("kty")
             .property(
@@ -361,6 +361,11 @@ impl PartialSchema for Jwk {
                 ),
             )
             .property("k", base64url("The value of an `oct` key."))
+            .property("pub", base64url("The public key of an `AKP` (ML-DSA) key."))
+            .property(
+                "priv",
+                base64url("The private key of an `AKP` (ML-DSA) key: its 32-byte seed."),
+            )
             .property(
                 "use",
                 string("The intended use of the key (RFC 7517 §4.2): `sig` or `enc`."),
@@ -374,7 +379,10 @@ impl PartialSchema for Jwk {
             )
             .property(
                 "alg",
-                string("The algorithm intended for use with the key (RFC 7517 §4.4)."),
+                string(
+                    "The algorithm intended for use with the key (RFC 7517 §4.4). Required for an \
+                     `AKP` key, whose parameter set it names (RFC 9964 §3).",
+                ),
             )
             .property("kid", string("The key id (RFC 7517 §4.5)."))
             .additional_properties(Some(AdditionalProperties::FreeForm(true)))

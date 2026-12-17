@@ -4,7 +4,7 @@ use core::fmt;
 use core::str::FromStr;
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use crate::vc::Timestamp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -108,17 +108,7 @@ impl SdJwt {
         } else {
             Some(Jwt::new(*last)?)
         };
-        let mut disclosures = Vec::with_capacity(middle.len());
-        let mut seen = HashSet::new();
-        for part in middle {
-            if part.is_empty() {
-                return Err(SdJwtError::Format("empty disclosure".into()));
-            }
-            if !seen.insert(*part) {
-                return Err(SdJwtError::DuplicateDisclosure((*part).to_owned()));
-            }
-            disclosures.push(Disclosure::parse(part)?);
-        }
+        let disclosures = parse_disclosures(middle.iter().copied())?;
         Ok(Self {
             jwt,
             disclosures,
@@ -213,28 +203,7 @@ impl SdJwt {
     /// [`SdJwtError::WrongDisclosureKind`], [`SdJwtError::ReservedClaimName`],
     /// [`SdJwtError::DuplicateClaim`] or [`SdJwtError::TooDeep`].
     pub fn process(&self) -> Result<Processed, SdJwtError> {
-        let mut payload = self.payload()?;
-        let alg = hash_algorithm(&payload)?;
-        payload.shift_remove(HashAlgorithm::CLAIM);
-        let mut processor = Processor::new(alg, &self.disclosures);
-        let issued = processor.object(payload, &ClaimPath::root(), None, 1)?;
-        if let Some(unused) = processor.used.iter().position(|used| !used) {
-            return Err(SdJwtError::UnusedDisclosure(
-                self.disclosures[unused].as_str().to_owned(),
-            ));
-        }
-        let mut payload = Value::Object(issued.clone());
-        strip_placeholders(&mut payload);
-        let Value::Object(payload) = payload else {
-            unreachable!("an object stays an object")
-        };
-        Ok(Processed {
-            payload,
-            disclosed: processor.disclosed,
-            undisclosed: processor.undisclosed,
-            issued,
-            parents: processor.parents,
-        })
+        process(self.payload()?, &self.disclosures)
     }
 
     /// This SD-JWT with only the disclosures `keep` selects and no key binding JWT, for
@@ -247,7 +216,8 @@ impl SdJwt {
     pub fn select(&self, mut keep: impl FnMut(&Disclosure) -> bool) -> Result<Self, SdJwtError> {
         let processed = self.process()?;
         let kept: Vec<bool> = self.disclosures.iter().map(&mut keep).collect();
-        self.selected(&processed, &kept)
+        let disclosures = selected(&self.disclosures, &processed, &kept)?;
+        Ok(Self::new(self.jwt.clone(), disclosures))
     }
 
     /// This SD-JWT with only the disclosures at `paths` and beneath them, plus the disclosures
@@ -262,48 +232,8 @@ impl SdJwt {
         paths: impl IntoIterator<Item = &'a ClaimPath>,
     ) -> Result<Self, SdJwtError> {
         let processed = self.process()?;
-        let mut kept = vec![false; self.disclosures.len()];
-        for path in paths {
-            let mut found = false;
-            for claim in &processed.disclosed {
-                if path.is_prefix_of(&claim.path) {
-                    found = true;
-                    let mut index = Some(claim.disclosure);
-                    while let Some(i) = index {
-                        kept[i] = true;
-                        index = processed.parents[i];
-                    }
-                }
-            }
-            if !found {
-                return Err(SdJwtError::NoSuchClaim(path.clone()));
-            }
-        }
-        self.selected(&processed, &kept)
-    }
-
-    /// The SD-JWT with the disclosures flagged in `kept`, checking their parents are kept.
-    fn selected(&self, processed: &Processed, kept: &[bool]) -> Result<Self, SdJwtError> {
-        for (i, disclosure) in self.disclosures.iter().enumerate() {
-            if !kept[i] {
-                continue;
-            }
-            if let Some(parent) = processed.parents[i]
-                && !kept[parent]
-            {
-                return Err(SdJwtError::MissingParentDisclosure {
-                    disclosure: disclosure.as_str().to_owned(),
-                    parent: self.disclosures[parent].as_str().to_owned(),
-                });
-            }
-        }
-        let disclosures = self
-            .disclosures
-            .iter()
-            .zip(kept)
-            .filter(|(_, kept)| **kept)
-            .map(|(d, _)| d.clone())
-            .collect();
+        let kept = kept_at(&processed, self.disclosures.len(), paths)?;
+        let disclosures = selected(&self.disclosures, &processed, &kept)?;
         Ok(Self::new(self.jwt.clone(), disclosures))
     }
 
@@ -328,8 +258,122 @@ impl SdJwt {
     }
 }
 
-/// The `_sd_alg` of `payload`.
-fn hash_algorithm(payload: &Map<String, Value>) -> Result<HashAlgorithm, SdJwtError> {
+/// Refuses a disclosure that `disclosures` holds twice, as [`parse_disclosures`] does.
+pub(super) fn check_distinct(disclosures: &[Disclosure]) -> Result<(), SdJwtError> {
+    let mut seen = HashSet::new();
+    for disclosure in disclosures {
+        if !seen.insert(disclosure.as_str()) {
+            return Err(SdJwtError::DuplicateDisclosure(
+                disclosure.as_str().to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The disclosures `parts` encode, in order, none of them empty or given twice.
+pub(super) fn parse_disclosures<'a>(
+    parts: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<Disclosure>, SdJwtError> {
+    let mut disclosures = Vec::new();
+    let mut seen = HashSet::new();
+    for part in parts {
+        if part.is_empty() {
+            return Err(SdJwtError::Format("empty disclosure".into()));
+        }
+        if !seen.insert(part) {
+            return Err(SdJwtError::DuplicateDisclosure(part.to_owned()));
+        }
+        disclosures.push(Disclosure::parse(part)?);
+    }
+    Ok(disclosures)
+}
+
+/// `payload`, the payload of an issuer-signed JWT, with `disclosures` matched to its digests
+/// (RFC 9901 §7.1); see [`SdJwt::process`].
+pub(super) fn process(
+    mut payload: Map<String, Value>,
+    disclosures: &[Disclosure],
+) -> Result<Processed, SdJwtError> {
+    let alg = hash_algorithm(&payload)?;
+    payload.shift_remove(HashAlgorithm::CLAIM);
+    let mut processor = Processor::new(alg, disclosures);
+    let issued = processor.object(payload, &ClaimPath::root(), None, 1)?;
+    if let Some(unused) = processor.used.iter().position(|used| !used) {
+        return Err(SdJwtError::UnusedDisclosure(
+            disclosures[unused].as_str().to_owned(),
+        ));
+    }
+    let mut payload = Value::Object(issued.clone());
+    strip_placeholders(&mut payload);
+    let Value::Object(payload) = payload else {
+        unreachable!("an object stays an object")
+    };
+    Ok(Processed {
+        payload,
+        disclosed: processor.disclosed,
+        undisclosed: processor.undisclosed,
+        issued,
+        parents: processor.parents,
+    })
+}
+
+/// Which of `count` disclosures, `processed` being what they were matched into, are at
+/// `paths` and beneath them, or are disclosures those are nested in; see [`SdJwt::disclose`].
+pub(super) fn kept_at<'a>(
+    processed: &Processed,
+    count: usize,
+    paths: impl IntoIterator<Item = &'a ClaimPath>,
+) -> Result<Vec<bool>, SdJwtError> {
+    let mut kept = vec![false; count];
+    for path in paths {
+        let mut found = false;
+        for claim in &processed.disclosed {
+            if path.is_prefix_of(&claim.path) {
+                found = true;
+                let mut index = Some(claim.disclosure);
+                while let Some(i) = index {
+                    kept[i] = true;
+                    index = processed.parents[i];
+                }
+            }
+        }
+        if !found {
+            return Err(SdJwtError::NoSuchClaim(path.clone()));
+        }
+    }
+    Ok(kept)
+}
+
+/// The `disclosures` flagged in `kept`, checking their parents are kept.
+pub(super) fn selected(
+    disclosures: &[Disclosure],
+    processed: &Processed,
+    kept: &[bool],
+) -> Result<Vec<Disclosure>, SdJwtError> {
+    for (i, disclosure) in disclosures.iter().enumerate() {
+        if !kept[i] {
+            continue;
+        }
+        if let Some(parent) = processed.parents[i]
+            && !kept[parent]
+        {
+            return Err(SdJwtError::MissingParentDisclosure {
+                disclosure: disclosure.as_str().to_owned(),
+                parent: disclosures[parent].as_str().to_owned(),
+            });
+        }
+    }
+    Ok(disclosures
+        .iter()
+        .zip(kept)
+        .filter(|(_, kept)| **kept)
+        .map(|(d, _)| d.clone())
+        .collect())
+}
+
+/// The hash algorithm `payload` names in `_sd_alg`, `sha-256` when it names none.
+pub(super) fn hash_algorithm(payload: &Map<String, Value>) -> Result<HashAlgorithm, SdJwtError> {
     match payload.get(HashAlgorithm::CLAIM) {
         None => Ok(HashAlgorithm::default()),
         Some(Value::String(name)) => HashAlgorithm::parse(name),
@@ -619,13 +663,13 @@ impl<'a> Processor<'a> {
 /// # Examples
 ///
 /// ```
-/// use chrono::{TimeZone as _, Utc};
+/// use identity_kit::vc::Timestamp;
 /// use identity_kit::sd_jwt_vc::KeyBinding;
 ///
 /// let binding = KeyBinding::new(
 ///     "https://verifier.example.org",
 ///     "1234567890",
-///     Utc.timestamp_opt(1748536865, 0).unwrap(),
+///     Timestamp::from_unix_seconds(1748536865).unwrap(),
 /// );
 /// let claims = binding.claims("fMV05vuMARs3uG0Dg0BYd_7mQR9EGBkRof0cTZyuqXE".to_owned());
 /// assert_eq!(claims.iat, Some(1748536865));
@@ -649,7 +693,7 @@ impl KeyBinding {
     pub fn new(
         audience: impl Into<String>,
         nonce: impl Into<String>,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
     ) -> Self {
         Self {
             audience: audience.into(),
@@ -666,17 +710,24 @@ impl KeyBinding {
         self
     }
 
-    /// The claims set of the key binding JWT, with `sd_hash`.
+    /// The claims set of the key binding JWT, with `sd_hash`. A further claim named `aud`,
+    /// `iat`, `nonce` or `sd_hash` is left out: the binding sets those, and a verifier checks
+    /// them.
     pub fn claims(&self, sd_hash: String) -> JwtClaims {
         let mut claims = JwtClaims::new().with_aud(self.audience.clone());
         claims.iat = Some(self.issued_at);
+        claims.additional = self
+            .additional
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "aud" | "iat" | "nonce" | "sd_hash"))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         claims
             .additional
             .insert("nonce".to_owned(), Value::String(self.nonce.clone()));
         claims
             .additional
             .insert("sd_hash".to_owned(), Value::String(sd_hash));
-        claims.additional.extend(self.additional.clone());
         claims
     }
 }

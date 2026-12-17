@@ -5,7 +5,7 @@ use std::error::Error;
 
 use crate::cause::cause;
 use crate::did::{DidDocument, DocumentError};
-use crate::jose::Jwk;
+use crate::jose::{Jwk, KeyType};
 
 /// Where the documents of a DID method live, which decides what creating one involves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +67,10 @@ pub struct MethodCapabilities {
     /// The fragment every verification method of the method is named with (`0` for `did:jwk`),
     /// or `None` when the fragment depends on the key or on the caller.
     pub fixed_fragment: Option<&'static str>,
+    /// The key types the method always refuses, so a caller can skip them without generating a
+    /// key first. Empty when the method takes any key type; a key of another type can still be
+    /// refused for what it holds.
+    pub refused_key_types: &'static [KeyType],
 }
 
 impl MethodCapabilities {
@@ -78,6 +82,7 @@ impl MethodCapabilities {
             hosting,
             single_key: false,
             fixed_fragment: None,
+            refused_key_types: &[],
         }
     }
 
@@ -100,6 +105,19 @@ impl MethodCapabilities {
     pub const fn with_fixed_fragment(mut self, fragment: &'static str) -> Self {
         self.fixed_fragment = Some(fragment);
         self
+    }
+
+    /// These capabilities with `refused_key_types` set.
+    #[must_use]
+    pub const fn with_refused_key_types(mut self, key_types: &'static [KeyType]) -> Self {
+        self.refused_key_types = key_types;
+        self
+    }
+
+    /// Whether the method can take a key of `key_type`: whether it isn't one of the
+    /// [`refused_key_types`](Self::refused_key_types).
+    pub fn accepts(&self, key_type: KeyType) -> bool {
+        !self.refused_key_types.contains(&key_type)
     }
 }
 

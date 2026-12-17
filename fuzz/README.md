@@ -15,6 +15,7 @@ One file per target in [`fuzz_targets/`](fuzz_targets/); the doc comment at the 
 | `did_document`       | `DidDocument` JSON: parse, serialize, re-parse equal; every method and reference resolved                 | a JSON document                                              |
 | `did_methods`        | `did:key`, `did:jwk`, `did:web`: the Read operations, a DID produced from a key resolves back to that key | a DID or HTTPS URL on the first line, then a JWK as JSON     |
 | `jose`               | `CompactJws::decode`, JWK JSON, Multikey, SPKI and PKCS #1 decoding, verification with any key            | a compact JWS on the first line, then a JWK as JSON or DER   |
+| `jws_json`           | `JsonJws` and `SdJwtJson` parsing in the general and the flattened syntax, the compact JWS and compact SD-JWT of each signature, `select` and `disclose`, removing signatures and unprotected parameters, `validate_json` and `validate_json_v2` against fixed issuer keys | a JWS in the JWS JSON Serialization                          |
 | `ecdsa_der`          | `ecdsa_signature_from_der`, `normalize_ecdsa_signature`: sizes, normalization idempotent                  | a DER `ECDSA-Sig-Value`, also tried as a raw `r \|\| s`       |
 | `jwe`                | `CompactJwe::decode`, decryption with the OpenID4VP §8.3 Verifier key and with the input key, `EcdhKey::from_jwk`; a decrypted JWE re-encrypts and decrypts to the same plaintext | a compact JWE on the first line, then a JWK as JSON |
 | `vc_jwt`             | `Jwt`, `JwtClaims`, VCDM 1.1 and 2.0 credentials and presentations, `data:` envelopes, presentation decoding | a JWT, a claims set or a credential as JSON                  |
@@ -23,7 +24,7 @@ One file per target in [`fuzz_targets/`](fuzz_targets/); the doc comment at the 
 | `sd_jwt`             | `Disclosure`, `SdJwt`, `SdJwtVc` parsing, `select` and `disclose`                                         | an SD-JWT, a disclosure or a digest                          |
 | `sd_jwt_roundtrip`   | `SdJwtBuilder`: arbitrary claims concealed along arbitrary paths process back to the same claims          | structured, derived from the bytes with `arbitrary`          |
 | `sd_jwt_vc_metadata` | type metadata, integrity metadata, status lists, claim paths, DID configuration resources                 | a JSON document, a status list token or an integrity string  |
-| `x509`               | `X509Certificate` reading, `X509Resolver` trust anchors and chain validation: a key only for a chain that validates, and then the leaf's own | a DER certificate                                            |
+| `x509`               | `X509Certificate` reading, `X509Resolver` trust anchors and chain validation under ECDSA and ML-DSA roots: a key only for a chain that validates, and then the leaf's own | a DER certificate                                            |
 
 ## Layout
 
@@ -43,7 +44,7 @@ libFuzzer starts from whatever inputs it is given and mutates from there, so a s
 The seeds in `seeds/<target>/` are the specification examples the integration tests run against (`tests/vectors/` and the inline vectors of `tests/`), plus a few hand-made edge cases.
 Every file is named after what it holds, so it can be read and reviewed: `rfc9901-simple-issuance.txt` is the issued SD-JWT of RFC 9901 §5, `did-core-example-20.json` is example 20 of DID Core, `empty-arrays-and-extension.json` is a hand-made document with every array empty and an extension property.
 The names are for people; libFuzzer reads only the bytes.
-The seeds of `x509` are certificates of the x509-limbo testcases the tests vendor (`tests/x509-limbo`, Apache License 2.0); the target builds its chain on two of them, `intermediate.der` and `root.der`.
+The seeds of `x509` are certificates of the x509-limbo testcases the tests vendor (`tests/x509-limbo`, Apache License 2.0); the target builds its chain on two of them, `intermediate.der` and `root.der`, and also trusts the roots of the `rfc9881::` testcases, `ml-dsa-44-root.der`, `ml-dsa-65-root.der` and `ml-dsa-87-root.der`, under which the `ml-dsa-*-leaf.der` seeds validate with ML-DSA.
 
 A target whose input is structured (`sd_jwt_roundtrip`, which derives a claims set and concealment paths from the bytes with `arbitrary`) has no seeds: no hand-written file means anything there, and the fuzzer builds its corpus from scratch within seconds.
 

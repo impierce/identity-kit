@@ -19,7 +19,8 @@ implemented; [`FEATURES.md`](FEATURES.md) tracks the status of each feature and 
    `KeyStoreCapabilities`. Adding either is a new module behind a feature plus registration; no
    `match` over a closed enum anywhere in the library.
 3. **JWT/JWS and SD-JWT, and JWE for encrypted responses.** No JSON-LD processing, no Data
-   Integrity proofs. `@context` is carried as data. JWE is what HAIP requires of an encrypted
+   Integrity proofs. `@context` is carried as data. A JWS is compact, or in the JWS JSON
+   Serialization where one payload needs several signatures (ADR 0014). JWE is what HAIP requires of an encrypted
    response and no more: ECDH-ES on P-256 with AES-GCM, compact serialization (ADR 0009).
 4. **The key store is shaped by remote signers.** Opaque key ids, one algorithm per key, optional
    key generation, declared algorithm support, JWS-ready signatures. A KMS or HSM is the design
@@ -51,7 +52,7 @@ identity-kit/
 ├── identity-kit/              # the published crate; lib name `identity_kit`
 │   └── src/
 │       ├── did/               # Did, DidUrl, DidMethod, DidDocument, VerificationMethod, Service, resolution metadata
-│       ├── jose/              # Jwk, JwsAlgorithm, JwsVerifier, compact JWS encode/decode, JwtClaims, compact JWE (`jwe`)
+│       ├── jose/              # Jwk, JwsAlgorithm, JwsVerifier, compact JWS encode/decode, JWS JSON Serialization, JwtClaims, compact JWE (`jwe`)
 │       ├── keys/              # KeyStore, KeySigner, KeyId, KeySpec; backends in_memory, software, pkcs11
 │       ├── identity/          # Identity, IdentityKind, Identifier, KeyStoreIdentity
 │       ├── resolver/          # DidResolver, DidProducer, MethodCapabilities, Resolver, DocumentCache, dereferencing, KeyReference, KeyResolver
@@ -77,10 +78,11 @@ All additive. CI runs `cargo hack --each-feature` and the no-default-features bu
 | `local-network` | off  | Development and tests only: `ReqwestClient::builder` opt-ins for loopback and private addresses (implies `reqwest`) |
 | `secp256k1`          | on      | `k256`                                                        |
 | `rsa`                | off     | `rsa`                                                         |
+| `ml-dsa`             | on      | `ml-dsa`, `shake`, `spki`; ML-DSA-44/65/87 and `AKP` keys (RFC 9964) and their `SubjectPublicKeyInfo` (RFC 9881), signing in the software stores; with `x509`, ML-DSA certificates in an `x5c` chain |
 | `in-memory`          | off     | test and development key store                                |
 | `software`           | on      | `zeroize`; JWK-file key store                                 |
 | `pkcs11`             | off     | `cryptoki`; `tokio` (`rt`) for the blocking pool; PKCS#11 key store |
-| `vc`                 | on      | `chrono` (`now`, `serde`, `std` only); W3C VC/VP JWT profile and validators |
+| `vc`                 | on      | `time` (`formatting`, `parsing`, `std` only) behind `vc::Timestamp`; W3C VC/VP JWT profile and validators |
 | `status-list`        | on      | `miniz_oxide` (the compressed list); the Token Status List for JWT and SD-JWT credentials; implies `vc` |
 | `sd-jwt`             | on      | `getrandom` (salts); implies `vc` and `status-list`           |
 | `domain-linkage`     | on      | implies `vc` and `did-web` (for `HttpClient`)                 |
@@ -170,13 +172,19 @@ impl Jwk {
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Jwk>;   // RSA `RSAPublicKey` (RFC 8017 A.1.1), what some vaults return
     pub fn to_pkcs1_der(&self) -> Result<Vec<u8>>;      // the same parser `rsa-pub` Multikeys use
 }
-pub enum JwsAlgorithm { EdDSA, ES256, ES256K, ES384, RS256, PS256 }  // From/TryFrom jsonwebtoken::Algorithm
+pub enum JwsAlgorithm { EdDSA, ES256, ES256K, ES384, RS256, PS256, MlDsa44, MlDsa65, MlDsa87 }  // From/TryFrom jsonwebtoken::Algorithm
+impl JwsAlgorithm { pub const fn jwk_type(self) -> (&'static str, Option<&'static str>); }  // the one alg → `kty`/`crv` mapping
+pub struct AcceptedAlgorithms(..);  // any() (the default) | only(algs), empty accepts none; From<[JwsAlgorithm; N]>, <&[JwsAlgorithm]>, <Vec<JwsAlgorithm>>, none for Option; accepts(alg): what a validator asks once it has decoded a header, before it reads the payload or resolves a key
 pub trait JwsVerifier: Send + Sync {
     fn verify(&self, alg: JwsAlgorithm, signing_input: &[u8], signature: &[u8], key: &Jwk) -> Result<(), VerificationError>;
 }
-pub struct DefaultVerifier;                    // ed25519-dalek, p256, k256 (secp256k1), rsa (rsa)
+pub struct DefaultVerifier;                    // ed25519-dalek, p256, k256 (secp256k1), rsa (rsa), ml-dsa (ml-dsa)
+pub fn ml_dsa_external_mu(key: &Jwk, message: &[u8]) -> Result<[u8; 64]>;  // the μ remote signers sign (AWS KMS `EXTERNAL_MU`)
 pub struct CompactJws { .. }                   // decode(token); header(), kid(), alg(), signing_input(), payload(), signature(), claims::<T>() (unverified)
 pub async fn encode_compact(header: &Header, payload: &[u8], signer: &dyn Signer) -> Result<String>;
+pub struct JsonJws { .. }                      // parse(json), general or flattened (RFC 7515 §7.2), at most MAX_SIGNATURES; payload(), signatures(), remove_signature(i); Display, Serialize
+pub struct JsonSignature { .. }                // protected_header(), unprotected_header(), alg(), protected_kid(), unprotected_kid(), signature(); decode() -> CompactJws (protected header), to_compact() (none unprotected)
+pub async fn encode_json(payload: &[u8], signers: &[(&JwsHeader, &dyn Signer)]) -> Result<JsonJws>;  // one payload, one signature per signer
 #[async_trait] pub trait Signer: Send + Sync { fn alg(&self) -> JwsAlgorithm; fn kid(&self) -> Option<&str>; async fn sign(&self, signing_input: &[u8]) -> Result<Vec<u8>>; }
 pub struct JwtClaims { iss, sub, aud: Option<OneOrMany<String>>, exp, nbf, iat, jti, additional }  // RFC 7519 registered claims; re-exported from `vc` (ADR 0006)
 pub enum OneOrMany<T> { One(T), Many(Vec<T>) }  // `aud`; DID Core `controller` and service `type`; re-exported from `did`
@@ -184,6 +192,14 @@ pub enum OneOrMany<T> { One(T), Many(Vec<T>) }  // `aud`; DID Core `controller` 
 
 `jsonwebtoken` has no ES256K; sign and verify it with `k256` directly. ECDSA signatures are always
 the JWS raw `r || s` form at the trait boundary.
+
+ML-DSA (RFC 9964) is pure ML-DSA with the empty context string, never HashML-DSA. Its key is an
+`AKP` JWK: `alg` names the parameter set, `pub` the public key, `priv` the 32-byte seed.
+`from_spki_der(KeyType::Akp, ..)` reads a KMS key's `SubjectPublicKeyInfo` and takes the parameter
+set from its RFC 9881 algorithm OID. A remote signer that caps the message size signs the external μ of the signing input; the `KeyStore` trait
+stays as it is, and a remote store calls `ml_dsa_external_mu` inside its own `sign`. `did:key` and
+`did:jwk` refuse `AKP` keys as too long and say so in `MethodCapabilities::refused_key_types`, so
+`KeyStoreIdentity` never offers or generates ML-DSA keys for them; `did:web` carries them (ADR 0012).
 
 With `jwe` (ADR 0009), the compact JWE of an encrypted response (OpenID4VP §8.3, HAIP §5):
 
@@ -210,13 +226,14 @@ Designed for remote signers first:
 - Private keys never leave the backend; `sign` is remote and async.
 - Generation is optional: a KMS or HSM is usually provisioned out of band.
 - One algorithm per key. Backends declare which algorithms they support (PKCS#11: Ed25519, ECDSA,
-  RSA depending on the module).
+  RSA depending on the module; the in-memory and software stores: EdDSA, ES256, ES256K and
+  ML-DSA-44/65/87, each behind its feature).
 - Backends convert their native signature encoding (such as DER-encoded ECDSA) to raw `r || s`.
 - Callers cache public keys; a round trip per `kid` lookup is unacceptable.
 
 ```rust
 pub struct KeyId(String);
-pub enum KeyType { Ed25519, P256, Secp256k1, Rsa2048, Rsa4096 }
+pub enum KeyType { Ed25519, P256, Secp256k1, Rsa2048, Rsa4096, Akp }  // for_algorithm(alg): the smallest that fits
 pub struct KeySpec { key_type: KeyType, alg: JwsAlgorithm, label: Option<String> }
 pub struct KeyStoreCapabilities { can_generate: bool, can_delete: bool, remote: bool, algorithms: Vec<JwsAlgorithm> }
 
@@ -260,6 +277,10 @@ pub struct KeyStoreIdentity { .. }   // over any KeyStore + DidProducers; bind(k
 - No external-signer hook: a remote or hardware signer is a `KeyStore`.
 - `KeyStoreIdentity` is vendor-agnostic; a KMS crate that implements `KeyStore` needs no glue.
   It binds existing keys and generates on first use only when asked (ADR 0006).
+- What `KeyStoreIdentity` publishes, in a DID it derives and from `public_jwk`, is the key's
+  required members, the store's `alg` and the RFC 7638 thumbprint as `kid`: never the store's
+  own key id (a label, a cloud key ARN), and the same `did:jwk` in every store that gives the
+  key the same `alg`.
 
 ## `resolver` and `methods`
 
@@ -283,18 +304,20 @@ pub enum KeyReference { DidUrl(DidUrl), Jwk(Jwk), X509Chain(Vec<Vec<u8>>), Jwks 
 impl KeyReference {
     pub fn from_jws(jws: &CompactJws, iss: Option<&str>) -> Result<Self, KeyReferenceError>;          // the first candidate
     pub fn candidates(jws: &CompactJws, iss: Option<&str>) -> Result<Vec<Self>, KeyReferenceError>;   // `kid` DID URL; `#frag` + DID `iss`; `x5c`; `kid` + HTTPS `iss`; `jwk`; `jku`
+    pub fn header_candidates(header: &JwsHeader, iss: Option<&str>) -> Result<Vec<Self>, KeyReferenceError>;  // the same, for a header that is not of a compact JWS
 }
 pub enum KeyRole { Issuer, Subject }                    // assertionMethod / authentication for a DID
 #[async_trait]
 pub trait KeyResolver: Send + Sync {
     async fn resolve_key(&self, key: &KeyReference, role: KeyRole) -> Result<Jwk, KeyResolutionError>;   // Unsupported(reference) when it cannot
-    async fn resolve_key_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Result<Jwk, KeyResolutionError>;   // provided: `resolve_key`; what the validators call
+    async fn resolve_key_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Result<Jwk, KeyResolutionError>;   // provided: `resolve_key`; at the validation time
+    async fn resolve_key_and_path_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Result<ResolvedKey, KeyResolutionError>;   // provided: `resolve_key_at` without a path; what the validators call; the key with the `IssuerPath` (CA names, trust anchor) an `x5c` chain validated along
 }
 pub struct CompositeKeyResolver(..);   // first resolver that does not answer Unsupported
 // in the crate: Resolver (DidUrl), DocumentKeyResolver (DidUrl, over documents supplied by the caller), JwkResolver (Jwk by value), JwksResolver<C: HttpClient> (Jwks, feature `jwks`), X509Resolver (X509Chain, feature `x509`)
 
 pub struct X509Resolver { .. }      // new(anchors: DER), from_pem; validate(chain, now) -> Jwk
-pub struct X509Certificate { .. }   // from_der; subject, issuer, dns_names, uris, not_before, not_after, key identifiers, sha256_thumbprint, public_key, binds(iss)
+pub struct X509Certificate { .. }   // from_der; subject, issuer, dns_names, uris, not_before, not_after, key identifiers, sha256_thumbprint, public_key, binds(iss); chain_matches_authority_key_identifiers(chain, aki)
 
 pub struct JwtValidator<R: KeyResolver, V: JwsVerifier = DefaultVerifier> { .. }   // validate, validate_as::<T>
 pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issuer_binding, required_claims, now: Option<i64>, leeway }
@@ -347,36 +370,64 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   path (RFC 5280 §6) at the validation time, which the validators pass through
   `KeyResolver::resolve_key_at`; the resolver adds HAIP's rule that the signing
   certificate is not self-signed, the validity of the anchor itself, `keyUsage` (`keyCertSign`
-  for a CA, `digitalSignature` or `nonRepudiation` for the leaf) and a 2048-bit floor for RSA. Revocation and certificate policies are
+  for a CA, `digitalSignature` or `nonRepudiation` for the leaf) and a 2048-bit floor for RSA.
+  A `keyUsage` is read as DER: one with a bit set among its unused bits or after
+  `decipherOnly` is refused (ADR 0013). The resolver names the signature algorithms it
+  hands `rustls-webpki` one by one, so the accepted set does not depend on the backends
+  enabled in `rustls-webpki`. Revocation and certificate policies are
   not checked, and any extended key usage is accepted. The issuer of such a token is the
   subject of the first certificate, read with `X509Certificate`; `iss` is optional for an
   SD-JWT VC signed this way and binds only as an `https` URL whose host is a `dNSName` of that
   certificate, never as a DID. An issuer signs
   with `jose::CertifiedSigner`, which carries its chain (`Signer::x5c`) into the `x5c` header
-  that `JwsHeader::for_signer` writes.
+  that `JwsHeader::for_signer` writes. A Wallet answers an `aki` trusted authorities query
+  (OpenID4VP §6.1.1.1, required by HAIP §5) with
+  `X509Certificate::chain_matches_authority_key_identifiers`: a chain matches when the
+  Authority Key Identifier of any of its certificates equals one of the query's base64url
+  values. It reads the chain without validating it; the DCQL query itself stays with the
+  protocol library. With `ml-dsa`, a certificate may carry an ML-DSA key and be signed with
+  ML-DSA as RFC 9881 has it (ADR 0013): `rustls-webpki` verifies those signatures with
+  algorithms the resolver hands it, which use the `ml-dsa` crate, so no second backend comes
+  in. The leaf's key resolves to an `AKP` JWK, a path may mix ML-DSA with the other
+  algorithms, and an ML-DSA key whose `keyUsage` encrypts or establishes keys is refused
+  (RFC 9881 §5): in a chain as any other path error, in a trust anchor with
+  `X509Error::TrustAnchorKeyUsage`.
 - Plain JWTs: `JwtValidator` validates a JWT that is not a credential (an OAuth 2.0 access
   token, RFC 9068) per RFC 7519 §7.2 and RFC 8725: an `alg` allow-list, the expected `typ`
   (case-insensitive, `application/` optional), the signature under the key the
   `KeyReference` names, the key bound to `iss` unless the options waive it for a resolver of
   trusted keys (`IssuerBinding::Any`), the expected `iss` and `aud`, `exp`/`nbf`/`iat` against
-  an injectable clock in `NumericDate` seconds (the lower layer has no `chrono`) with a
+  an injectable clock in `NumericDate` seconds (the lower layer has no date-time crate) with a
   leeway, and required claims. It lives in `resolver` because it needs `KeyResolver`.
 
 ## Upper layer
 
-- `vc` (`vc`): `Jwt` newtype; `JwtClaims` re-exported from `jose`, with its `chrono` conversions;
+- `vc` (`vc`): `Jwt` newtype; `JwtClaims` re-exported from `jose`, with its `Timestamp` conversions;
   `Credential`/`Presentation` for the VCDM 1.1 JWT profile, built with `new` and `with_*`
   setters, checked on deserialization, with `to_jwt_claims`/`from_jwt_claims`
   (`iss`/`sub`/`jti`/`nbf`/`exp` mapping, a claim and its property must agree), deprecated
   outside domain linkage through deprecated aliases (ADR 0007);
   `CredentialV2`/`PresentationV2` as VC-JOSE-COSE JWT payloads (`typ: vc+jwt`/`vp+jwt`) and
-  `EnvelopedVc`/`EnvelopedVp` over `data:` URLs; `chrono::DateTime<Utc>` timestamps serialized
-  RFC 3339; `vc::validation` with `JwtCredentialValidator` and `JwtPresentationValidator`
+  `EnvelopedVc`/`EnvelopedVp` over `data:` URLs; `vc::Timestamp` timestamps (ADR 0011), serialized
+  RFC 3339 in UTC; `vc::validation` with `JwtCredentialValidator` and `JwtPresentationValidator`
   (each with `validate` for 1.1, deprecated, and `validate_v2` for 2.0, picked by the caller
   from `typ`)
   over `JwsVerifier` + `resolver::KeyResolver` (the key the token's `KeyReference` names, under
   `assertionMethod` or `authentication`), `TimeOptions` (explicit `now`, leeway), issuer and
   holder binding to the party the `KeyReference` names, audience and nonce, accepted `typ` beyond the profile's,
+  `jose::AcceptedAlgorithms` per signing party, each list governing the signature of that party
+  alone: the credential's issuer (`CredentialValidationOptions`, in `sd_jwt_vc` the issuer-signed
+  JWT, `SdJwtValidationOptions`), the presentation's holder (`PresentationValidationOptions`, in
+  `linked_vp` `LinkedVpValidationOptions`), the holder's key binding JWT (`KeyBindingOptions`) and
+  the Status Issuer's status list token (`StatusListCheck::with_accepted_algorithms`, which no
+  list of the credential options reaches);
+  `with_accepted_algorithms_for_presentation_and_credentials` sets one list on a presentation,
+  its credentials and their key binding JWTs. A token in another algorithm is refused once its
+  header is decoded: its claims are not read (for a status list token, the list is not
+  decompressed), no key is resolved for it and nothing is verified. A linked presentation and
+  a domain linkage credential are first checked for their DID and origin, so one of another
+  party is reported as such whatever its algorithm. The list governs the `alg` of the
+  JWS; the algorithms the certificates of an `x5c` chain are signed in are the `X509Resolver`'s,
   `SubjectHolderRelationship`, `FailFast`, one format-agnostic `StatusCheck` trait over
   `CredentialStatus::Vcdm` (and `CredentialStatus::StatusClaim` with `status-list`, for the
   `status` claim of SD-JWT and JWT credentials alike, Token Status List §6.1) with a `StatusPolicy`,
@@ -385,7 +436,9 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
 - `sd_jwt_vc` (`sd-jwt`): RFC 9901 implemented in the crate (ADR 0005): `Disclosure`,
   `SdJwt` (parse, `process` per §7.1, `disclose`/`select` for presentation, `sign_key_binding`),
   `SdJwtBuilder` concealing claims at `ClaimPath`s (recursive disclosures, decoys, pluggable
-  salts); `SdJwtVc` with `typ: dc+sd-jwt` (`vc+sd-jwt` accepted when the payload has `vct`),
+  salts); `SdJwtJson`, the SD-JWT in the JWS JSON Serialization (RFC 9901 §8) with one or several
+  issuer signatures, `disclosures` and `kb_jwt` in the first unprotected header, the key binding
+  JWT's `sd_hash` over the first signature, `sign_json` on the builders (ADR 0014); `SdJwtVc` with `typ: dc+sd-jwt` (`vc+sd-jwt` accepted when the payload has `vct`),
   `SdJwtVcClaims` with the registered claims first-class and the non-disclosable ones
   enforced, `SdJwtVcBuilder`; `SdJwtCredentialV2` for a VCDM 2.0 credential secured with
   SD-JWT (VC-JOSE-COSE §3.2.1: `typ: vc+sd-jwt`, the `CredentialV2` as the payload, `cnf` and
@@ -397,7 +450,10 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   period, key binding with `KeyBindingOptions` and the holder key from `cnf` (`jwk` or `kid`)
   under `authentication`, required as the `KeyBindingPolicy` decides: whenever the options are
   given (the default), or whenever the credential has `cnf` (HAIP), the `vc` `StatusCheck` with a `StatusPolicy` for `status` and
-  `credentialStatus`). `JwtPresentationValidator::validate_v2` unwraps `vc+sd-jwt` envelopes
+  `credentialStatus`; `validate_json` and `validate_json_v2` for an `SdJwtJson`: every signature
+  in an accepted algorithm validated as that of a compact SD-JWT, the others ignored, at least
+  one counting, one in each `required_algorithms`, no key twice, one issuer, a
+  `SignatureResult` per signature, ADR 0014). `JwtPresentationValidator::validate_v2` unwraps `vc+sd-jwt` envelopes
   next to `vc+jwt` ones (`PresentedCredentialV2`), with key binding required per
   `PresentationValidationOptions` and its `KeyBindingPolicy`.
 - `status_list` (`status-list`): the IETF Token Status List (draft 21), which the draft defines for
@@ -449,7 +505,7 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   once ported.
 - Determinism: same inputs produce byte-identical documents and configuration resources.
 - Layer boundary: `cargo build --no-default-features --features did-key,software` must succeed and
-  `cargo tree` in that configuration must not list `chrono`, `miniz_oxide` or `sd-jwt-payload`.
+  `cargo tree` in that configuration must not list `time`, `miniz_oxide` or `sd-jwt-payload`.
 - `cargo hack --each-feature`, `cargo publish --dry-run`, `cargo deny`, and clippy with
   `-D warnings` on the default lint set plus the lints `[lints.clippy]` in `Cargo.toml` adds:
   `clippy::pedantic` without `must_use_candidate` and `assert_is_empty`, and `dbg_macro`, `todo`, `print_stdout`,

@@ -3,11 +3,11 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use crate::vc::Timestamp;
 
 use crate::cause::cause;
 use crate::did::{OneOrMany, Uri};
-use crate::jose::{JwsError, VerificationError};
+use crate::jose::{JwsAlgorithm, JwsError, VerificationError};
 use crate::resolver::{JwsKeyError, KeyReference, KeyReferenceError, KeyResolutionError};
 use crate::vc::CredentialError;
 
@@ -27,6 +27,16 @@ pub enum ValidationError {
     /// The token is not a compact JWS this crate decodes.
     #[error("invalid JWS: {0}")]
     Jws(#[from] JwsError),
+    /// The token is signed in an algorithm the options do not accept
+    /// ([`AcceptedAlgorithms`](crate::jose::AcceptedAlgorithms)). Its key was not resolved and
+    /// its signature not verified.
+    ///
+    /// The algorithm is always one this crate knows. A token whose `alg` is any other name
+    /// (`HS256`, `none`, a name in another case) fails earlier, with or without a list: it
+    /// does not decode ([`JwsError::UnsupportedAlgorithm`]), so it is no
+    /// [`Jwt`](crate::vc::Jwt) to hand to a validator.
+    #[error("algorithm `{0}` is not accepted")]
+    DisallowedAlgorithm(JwsAlgorithm),
     /// The JWS header names no key this crate can look for: no `kid`, a `kid` that is not a
     /// DID URL, a DID URL with a path or DID parameters, a relative `kid` without a DID issuer.
     #[error(transparent)]
@@ -91,28 +101,28 @@ pub enum ValidationError {
         key: Box<KeyReference>,
     },
     /// The token or credential is not valid yet.
-    #[error("not valid before {} (now is {})", not_before.to_rfc3339(), now.to_rfc3339())]
+    #[error("not valid before {} (now is {})", not_before, now)]
     NotYetValid {
         /// When it becomes valid.
-        not_before: DateTime<Utc>,
+        not_before: Timestamp,
         /// The validation time.
-        now: DateTime<Utc>,
+        now: Timestamp,
     },
     /// The token or credential has expired.
-    #[error("expired at {} (now is {})", expired_at.to_rfc3339(), now.to_rfc3339())]
+    #[error("expired at {} (now is {})", expired_at, now)]
     Expired {
         /// When it expired.
-        expired_at: DateTime<Utc>,
+        expired_at: Timestamp,
         /// The validation time.
-        now: DateTime<Utc>,
+        now: Timestamp,
     },
     /// The token claims to have been issued in the future.
-    #[error("issued at {}, after now ({})", issued_at.to_rfc3339(), now.to_rfc3339())]
+    #[error("issued at {}, after now ({})", issued_at, now)]
     IssuedInFuture {
         /// The `iat`.
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
         /// The validation time.
-        now: DateTime<Utc>,
+        now: Timestamp,
     },
     /// The `aud` does not include the expected audience.
     #[error("audience {found:?} does not include {expected:?}")]
@@ -209,6 +219,17 @@ pub enum StatusError {
         /// The underlying error.
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    /// The status list token is signed in an algorithm the check does not accept. Its list
+    /// was not decoded, its key not resolved and its signature not verified. The algorithm is
+    /// one this crate knows; a token whose `alg` it does not know is
+    /// [`InvalidList`](Self::InvalidList), as any token that does not decode.
+    #[error("status list {uri} is signed with `{algorithm}`, which is not accepted")]
+    DisallowedAlgorithm {
+        /// The status list URI the credential references.
+        uri: String,
+        /// The `alg` of the status list token.
+        algorithm: JwsAlgorithm,
+    },
     /// The key that signed the status list could not be resolved; the source is the
     /// resolver's error.
     #[error("status list {uri}: cannot resolve key {key}: {source}")]
@@ -221,18 +242,14 @@ pub enum StatusError {
         source: KeyResolutionError,
     },
     /// The status list has expired.
-    #[error(
-        "status list {uri} expired at {} (now is {})",
-        expired_at.to_rfc3339(),
-        now.to_rfc3339()
-    )]
+    #[error("status list {uri} expired at {} (now is {})", expired_at, now)]
     Expired {
         /// The status list URI the credential references.
         uri: String,
         /// Its `exp`.
-        expired_at: DateTime<Utc>,
+        expired_at: Timestamp,
         /// The validation time.
-        now: DateTime<Utc>,
+        now: Timestamp,
     },
     /// The credential's index is beyond the end of the status list.
     #[error("index {idx} is out of range of status list {uri} of {len} entries")]

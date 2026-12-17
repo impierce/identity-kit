@@ -11,7 +11,7 @@ use std::error::Error as _;
 use identity_kit::did::{
     DEFAULT_MAX_LEN, Did, DidDocument, DidError, DidUrl, ResolutionErrorKind, ResolutionOptions,
 };
-use identity_kit::jose::Jwk;
+use identity_kit::jose::{Jwk, KeyType};
 use identity_kit::methods::DidJwk;
 use identity_kit::resolver::{
     DereferenceError, DidProducer, DidResolver, Hosting, ProduceError, Resolver,
@@ -139,6 +139,7 @@ async fn create_operation() {
     assert_eq!(capabilities.hosting, Hosting::Embedded);
     assert!(capabilities.single_key && !capabilities.updatable);
     assert_eq!(capabilities.fixed_fragment, Some("0"));
+    assert_eq!(capabilities.refused_key_types, [KeyType::Akp]);
 
     // Create: serialize the JWK with the JSON Canonicalization Scheme (RFC 8785), base64url-encode
     // it, prefix `did:jwk:`. The specification's P-256 example is in JCS order, so the same key
@@ -501,4 +502,23 @@ async fn numbers_take_their_canonical_form() {
     assert_eq!(produced, DidJwk::document(&did).unwrap());
     let key = serde_json::to_value(produced.verification_method[0].public_key_jwk()).unwrap();
     assert_eq!(key["ext"], json!(46285));
+}
+
+/// The public part of the RFC 9964 Appendix A.1 key, an ML-DSA-44 `AKP` key.
+fn rfc9964_public() -> Jwk {
+    serde_json::from_str::<Jwk>(include_str!("vectors/rfc9964/ml_dsa_44_jwk.json"))
+        .unwrap()
+        .public()
+}
+
+#[test]
+fn akp_key_too_long_for_did_jwk() {
+    let result = DidJwk::did(&rfc9964_public());
+
+    assert_eq!(
+        result,
+        Err(DidError::TooLong {
+            max: DidJwk::MAX_DID_LEN
+        })
+    );
 }

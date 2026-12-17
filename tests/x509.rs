@@ -5,6 +5,8 @@
 #![cfg(feature = "x509")]
 
 mod common;
+#[path = "x509/rfc9881.rs"]
+mod rfc9881;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -525,6 +527,91 @@ fn reads_a_certificate() {
     }
 }
 
+/// The `keyIdentifier`s of the Authority Key Identifier extensions of the chain of
+/// `tests/x509-limbo/signer.json`, base64url-encoded as an `aki` trusted authorities query of
+/// OID4VP §6.1.1.1 gives them. The leaf's is the intermediate's Subject Key Identifier
+/// `C9:0C:F0:2E:…:8E:8B`, the intermediate's the root's `7D:BC:73:FB:…:C8:4B`; the root has none.
+const LEAF_AKI: &str = "yQzwLg_WWHiALYf1z8L4yLnIjos";
+const INTERMEDIATE_AKI: &str = "fbxz-38oM7_5qJQ8oLBNF1E0yEs";
+/// The leaf's own Subject Key Identifier `B6:E3:18:78:…:1E:63`, no certificate's authority.
+const LEAF_SKI: &str = "tuMYeJhOWz-mD02uhOE6zRt_HmM";
+
+#[test]
+fn matches_authority_key_identifiers() {
+    let certified = certified();
+    let chain = &certified.chain;
+    let matches = |chain: &[Vec<u8>], identifiers: &[&str]| {
+        X509Certificate::chain_matches_authority_key_identifiers(chain, identifiers).unwrap()
+    };
+    // Any certificate of the chain may match, the leaf as well as the intermediate.
+    assert!(matches(chain, &[LEAF_AKI]));
+    assert!(matches(chain, &[INTERMEDIATE_AKI]));
+    assert!(matches(chain, &[LEAF_SKI, INTERMEDIATE_AKI]));
+    // The chain can be a single certificate.
+    assert!(matches(&chain[..1], &[LEAF_AKI]));
+    assert!(!matches(&chain[..1], &[INTERMEDIATE_AKI]));
+    // A Subject Key Identifier is not an Authority Key Identifier.
+    assert!(!matches(chain, &[LEAF_SKI]));
+    assert!(!matches(chain, &[]));
+    // The root has no Authority Key Identifier extension: nothing matches it, its own Subject
+    // Key Identifier included.
+    let root = std::slice::from_ref(&certified.anchor);
+    assert!(
+        X509Certificate::from_der(&certified.anchor)
+            .unwrap()
+            .authority_key_identifier()
+            .is_none()
+    );
+    assert!(!matches(root, &[INTERMEDIATE_AKI, LEAF_AKI]));
+    // With the trust anchor in the chain, its identifiers count like any other.
+    let whole = [chain.clone(), vec![certified.anchor.clone()]].concat();
+    assert!(matches(&whole, &[INTERMEDIATE_AKI]));
+    // The raw bytes are compared: the same value in another encoding is not the query's.
+    let padded = format!("{LEAF_AKI}=");
+    let base64 = LEAF_AKI.replace('_', "/");
+    for (index, identifiers) in [
+        (0, vec![padded.as_str()]),
+        (1, vec![INTERMEDIATE_AKI, base64.as_str()]),
+        (0, vec!["not base64url!"]),
+    ] {
+        let result = X509Certificate::chain_matches_authority_key_identifiers(chain, &identifiers);
+        assert!(
+            matches!(&result, Err(X509Error::InvalidKeyIdentifier { index: found }) if *found == index),
+            "{identifiers:?}: {result:?}"
+        );
+    }
+}
+
+/// A chain that does not read is an error, not a mismatch.
+#[test]
+fn matching_authority_key_identifiers_reads_the_whole_chain() {
+    let certified = certified();
+    assert!(matches!(
+        X509Certificate::chain_matches_authority_key_identifiers(&[], [LEAF_AKI]),
+        Err(X509Error::EmptyChain)
+    ));
+    // A malformed certificate is an error wherever it stands, after a match too.
+    for (broken, index) in [
+        (
+            vec![b"not a certificate".to_vec(), certified.chain[1].clone()],
+            0,
+        ),
+        (
+            vec![
+                certified.chain[0].clone(),
+                certified.chain[1][..40].to_vec(),
+            ],
+            1,
+        ),
+    ] {
+        let result = X509Certificate::chain_matches_authority_key_identifiers(&broken, [LEAF_AKI]);
+        assert!(
+            matches!(&result, Err(X509Error::InvalidCertificate { index: found, .. }) if *found == index),
+            "{result:?}"
+        );
+    }
+}
+
 /// ISRG Root X2, a root of Let's Encrypt with a P-384 key (<https://letsencrypt.org/certificates/>),
 /// SHA-256 fingerprint `69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70`.
 const ISRG_ROOT_X2: &str = "\
@@ -802,6 +889,63 @@ fn chain_limits_and_malformed_certificates() {
     }
 }
 
+/// A P-256 root, `CN=EKU Root`, and two leaves it issued for `example.com` with one key: one
+/// with the extended key usage `serverAuth`, one whose extension holds `SEQUENCE { INTEGER 1 }`
+/// where RFC 5280 §4.2.1.12 has a `SEQUENCE OF KeyPurposeId`. Made with OpenSSL 3.0
+/// (`extendedKeyUsage = serverAuth`, and `2.5.29.37 = DER:30:03:02:01:01`); valid from
+/// 2026-12-17 for 100 years.
+const EKU_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBVzCB/6ADAgECAgEBMAoGCCqGSM49BAMCMBMxETAPBgNVBAMMCEVLVSBSb290
+MCAXDTI2MTIxNzA3MTcyNloYDzIxMjYxMTIzMDcxNzI2WjATMREwDwYDVQQDDAhF
+S1UgUm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIRZyIuoMfRaK5IKsf6O
+epwjmh0Rh5plbiDHH1I624igIFDmoKiB3hCSbFvZc02L88Fg7673Na+0ScJ64nR1
+E96jQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQW
+BBTPnLXxXEwBt1gKHC6NOAwQOSNvczAKBggqhkjOPQQDAgNHADBEAiAjC7QH8g49
+wcmSEdhwDPlT4yTnWpYXzp+7G5KkbA0YnAIgDTCFuHVT+CILt9vyDvFYWwd+VYWr
+Angs+8R3xBgdwRA=
+-----END CERTIFICATE-----";
+const EKU_SERVER_AUTH: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBqDCCAU+gAwIBAgIBAjAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhFS1UgUm9v
+dDAgFw0yNjEyMTcwNzE3MjZaGA8yMTI2MTEyMzA3MTcyNlowFjEUMBIGA1UEAwwL
+ZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgP2F9Eslj+L55
+qU6+pS2KPOQgF8J89NaR6LgPvnmhsMrc6KExPQT9IX4l8+8FtQAY875+g1UxTmiS
+HO5HHyLDo4GOMIGLMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBYGA1Ud
+EQQPMA2CC2V4YW1wbGUuY29tMB8GA1UdIwQYMBaAFM+ctfFcTAG3WAocLo04DBA5
+I29zMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBSoQdMa8grvRO9Z9Y97
+8tq/LgeVmDAKBggqhkjOPQQDAgNHADBEAiBwFHSN8IEPFFbppFAl/JNCWhFxYapa
+UgRnchiScYQmFwIgGhLzB6rKNkoZXH2KpuyQmhf2zkMsfWheYmZfDQeEeWM=
+-----END CERTIFICATE-----";
+const EKU_MALFORMED: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBojCCAUigAwIBAgIBAjAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhFS1UgUm9v
+dDAgFw0yNjEyMTcwNzE3MjZaGA8yMTI2MTEyMzA3MTcyNlowFjEUMBIGA1UEAwwL
+ZXhhbXBsZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQgP2F9Eslj+L55
+qU6+pS2KPOQgF8J89NaR6LgPvnmhsMrc6KExPQT9IX4l8+8FtQAY875+g1UxTmiS
+HO5HHyLDo4GHMIGEMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBYGA1Ud
+EQQPMA2CC2V4YW1wbGUuY29tMB8GA1UdIwQYMBaAFM+ctfFcTAG3WAocLo04DBA5
+I29zMAwGA1UdJQQFMAMCAQEwHQYDVR0OBBYEFKhB0xryCu9E71n1j3vy2r8uB5WY
+MAoGCCqGSM49BAMCA0gAMEUCIGBWqZAOXz6yQzV8PumrYEZEzIJyJKiRf5BbuhaY
+YXnwAiEApAdwadmJvWhpwAwQm0zUQDrzH06mMvs6t0yQoLyBp68=
+-----END CERTIFICATE-----";
+
+/// Any extended key usage is accepted, but an extension that is not a list of OIDs is a
+/// malformed certificate.
+#[test]
+fn extended_key_usage_must_be_a_list_of_oids() {
+    let resolver = X509Resolver::new([der(EKU_ROOT)]).unwrap();
+    let leaf = der(EKU_SERVER_AUTH);
+    let now = X509Certificate::from_der(&leaf).unwrap().not_before() + 1;
+    assert!(resolver.validate(&[leaf], now).is_ok());
+
+    let result = resolver.validate(&[der(EKU_MALFORMED)], now);
+    assert!(
+        matches!(&result, Err(X509Error::PathValidation(source)) if format!("{source:?}") == "BadDer"),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn trust_anchors_are_ca_certificates() {
     let certified = certified();
@@ -938,6 +1082,73 @@ async fn resolves_only_certificate_chains() {
     );
 }
 
+/// The key of a chain comes with the path the chain validates along: the subject name of its
+/// intermediate CA and the trust anchor it ends at, of those a resolver trusts. A chain that
+/// does not validate yields neither, and a key by value, or from a resolver that does not
+/// validate chains, comes without a path.
+#[tokio::test]
+async fn a_key_comes_with_the_issuer_path_its_chain_validates_along() {
+    let certified = certified();
+    let resolver = X509Resolver::new([other_anchor(), certified.anchor.clone()]).unwrap();
+    let chain = KeyReference::X509Chain(certified.chain.clone());
+    // The subject name of the intermediate CA, `OU=…, CN=x509-limbo-intermediate-pathlen-0`, as
+    // its certificate encodes it: the 104 octets after the version, serial, signature algorithm,
+    // issuer and validity of its `TBSCertificate`.
+    let intermediate = certified.chain[1][109..213].to_vec();
+    assert_eq!(intermediate[..2], [0x30, 102]);
+    let after = 31_536_000_002;
+    let shared = Arc::new(resolver.clone());
+    let composite = CompositeKeyResolver::new()
+        .with(JwkResolver)
+        .with(resolver.clone());
+    let resolvers: [&dyn KeyResolver; 4] = [&resolver, &shared, &&resolver, &composite];
+    for resolver in resolvers {
+        for role in [KeyRole::Issuer, KeyRole::Subject] {
+            let answer = resolver
+                .resolve_key_and_path_at(&chain, role, DEFAULT_TIME)
+                .await
+                .unwrap();
+            assert_eq!(answer.key(), &certified.key);
+            let path = answer.issuer_path().unwrap();
+            assert_eq!(path.anchor(), certified.anchor);
+            assert_eq!(path.intermediates(), std::slice::from_ref(&intermediate));
+        }
+        let error = resolver
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, after)
+            .await
+            .unwrap_err();
+        assert!(!error.is_unsupported(), "{error:?}");
+    }
+    // The other anchor alone does not certify the chain.
+    let other = X509Resolver::new([other_anchor()]).unwrap();
+    let error = other
+        .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap_err();
+    assert!(!error.is_unsupported(), "{error:?}");
+    let by_value = KeyReference::Jwk(Box::new(certified.key.clone()));
+    assert!(
+        resolver
+            .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
+    );
+    let answer = composite
+        .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap();
+    assert_eq!(answer.key(), &certified.key);
+    assert_eq!(answer.issuer_path(), None);
+    assert!(
+        JwkResolver
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
+    );
+}
+
 /// A signer with a chain names its key by `x5c`, and by nothing else.
 #[test]
 fn certified_signer_puts_the_chain_in_the_header() {
@@ -1064,9 +1275,9 @@ mod jwt {
 
 #[cfg(feature = "vc")]
 mod vc {
-    use chrono::{TimeZone as _, Utc};
     use identity_kit::did::Uri;
     use identity_kit::jose::DefaultVerifier;
+    use identity_kit::vc::Timestamp;
     use identity_kit::vc::validation::{
         CredentialValidationOptions, JwtCredentialValidator, TimeOptions, ValidationError,
     };
@@ -1091,8 +1302,9 @@ mod vc {
         let certified = certified();
         let validator = JwtCredentialValidator::new(resolver(&certified), DefaultVerifier);
         let at = |seconds: i64| {
-            CredentialValidationOptions::new()
-                .with_time(TimeOptions::at(Utc.timestamp_opt(seconds, 0).unwrap()))
+            CredentialValidationOptions::new().with_time(TimeOptions::at(
+                Timestamp::from_unix_seconds(seconds).unwrap(),
+            ))
         };
 
         let named = credential(&certified, "https://example.com").await;
@@ -1132,19 +1344,19 @@ mod vc {
 mod sd_jwt_vc {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::{DateTime, TimeZone as _, Utc};
     use identity_kit::jose::DefaultVerifier;
     use identity_kit::sd_jwt_vc::validation::{SdJwtValidationError, SdJwtValidationOptions};
     use identity_kit::sd_jwt_vc::{SdJwtCredentialValidator, SdJwtVc, SdJwtVcBuilder};
     use identity_kit::vc::CredentialError;
+    use identity_kit::vc::Timestamp;
     use identity_kit::vc::validation::{TimeOptions, ValidationError};
 
     use super::*;
 
     const VCT: &str = "urn:eudi:pid:1";
 
-    fn now() -> DateTime<Utc> {
-        Utc.timestamp_opt(DEFAULT_TIME, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_unix_seconds(DEFAULT_TIME).unwrap()
     }
 
     fn builder() -> SdJwtVcBuilder {
@@ -1221,7 +1433,7 @@ mod sd_jwt_vc {
         // The certificates must be valid at the validation time, not at the current one: the
         // chain expires in 2969, and the credential itself never does.
         let late = SdJwtValidationOptions::new().with_time(TimeOptions::at(
-            Utc.timestamp_opt(31_536_000_002, 0).unwrap(),
+            Timestamp::from_unix_seconds(31_536_000_002).unwrap(),
         ));
         assert!(key_resolution(
             &validator.validate_credential(credential, &late).await
@@ -1427,6 +1639,31 @@ mod sd_jwt_vc {
             "{result:?}"
         );
 
+        // A chain beside it changes nothing when the key is resolved by value: the chain is
+        // what binds, and a resolver that does not validate chains goes on to the `jwk`.
+        let x5c: Vec<String> = certified
+            .chain
+            .iter()
+            .map(|certificate| STANDARD.encode(certificate))
+            .collect();
+        header.additional.insert("x5c".to_owned(), json!(x5c));
+        let sd_jwt = identity_kit::sd_jwt_vc::SdJwtBuilder::new(
+            identity_kit::sd_jwt_vc::SdJwtVcClaims::new(VCT).to_map(),
+        )
+        .sign(&header, certified.signer.signer())
+        .await
+        .unwrap();
+        let result = validator(JwkResolver).validate(&sd_jwt, &options()).await;
+        assert!(
+            matches!(
+                &result,
+                Err(SdJwtValidationError::Validation(
+                    ValidationError::Credential(CredentialError::MissingClaim("iss"))
+                ))
+            ),
+            "{result:?}"
+        );
+
         // Without `iss` and without a chain, no key is looked for at all: a `kid` that is a
         // DID URL would otherwise send the resolver to that DID's document first.
         let asked = Arc::new(KeySet {
@@ -1466,12 +1703,12 @@ mod sd_jwt_vc {
 
 #[cfg(all(feature = "status-list", feature = "did-web"))]
 mod status_list {
-    use chrono::{TimeZone as _, Utc};
     use identity_kit::jose::DefaultVerifier;
     use identity_kit::methods::web::HttpResponse;
     use identity_kit::status_list::{
         Status, StatusList, StatusListCheck, StatusListRef, StatusListToken,
     };
+    use identity_kit::vc::Timestamp;
     use identity_kit::vc::validation::{
         CredentialStatus, StatusCheck as _, StatusError, TimeOptions,
     };
@@ -1486,7 +1723,7 @@ mod status_list {
     #[tokio::test]
     async fn token_is_verified_under_its_chain() {
         let certified = certified();
-        let issued_at = Utc.timestamp_opt(DEFAULT_TIME, 0).unwrap();
+        let issued_at = Timestamp::from_unix_seconds(DEFAULT_TIME).unwrap();
         let token = StatusListToken::new(URI, issued_at, StatusList::new(1, 8).unwrap())
             .sign(&certified.signer)
             .await
@@ -1496,7 +1733,7 @@ mod status_list {
 
         let serving = || Web::default().with(URI, HttpResponse::new(200, token.as_str()));
         let status = Status::status_list(StatusListRef::new(URI, 0));
-        let at = |seconds: i64| TimeOptions::at(Utc.timestamp_opt(seconds, 0).unwrap());
+        let at = |seconds: i64| TimeOptions::at(Timestamp::from_unix_seconds(seconds).unwrap());
 
         let check = StatusListCheck::new(serving(), resolver(&certified), DefaultVerifier);
         check

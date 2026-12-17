@@ -109,7 +109,8 @@ impl<S: KeyStore> KeySigner<S> {
     /// [`KeyStoreError::UnsupportedAlgorithm`] when the store does not advertise `alg`,
     /// [`KeyStoreError::AlgorithmMismatch`] when `public` names another algorithm, and
     /// [`KeyStoreError::InvalidKey`] when `public` carries private parameters or is not a key
-    /// for `alg` (its `kty` and `crv`).
+    /// for `alg` (its `kty` and `crv`, and for an `AKP` key the `alg` it must have and the
+    /// length of its `pub`).
     ///
     /// # Examples
     ///
@@ -155,6 +156,16 @@ impl<S: KeyStore> KeySigner<S> {
             ));
         }
         check_alg(&key, &public, alg)?;
+        // RFC 9964 §5: an `AKP` key names its parameter set, and `pub` has that set's length.
+        if public.kty() == "AKP"
+            && let Err(error) = public.ml_dsa_public_key()
+        {
+            return Err(KeyStoreError::InvalidKey {
+                key,
+                reason: "the given public JWK is not an ML-DSA public key".to_owned(),
+                source: Some(Box::new(error)),
+            });
+        }
         Ok(Self {
             store,
             key,
@@ -210,16 +221,12 @@ fn check_alg(key: &KeyId, public: &Jwk, alg: JwsAlgorithm) -> Result<(), KeyStor
     }
 }
 
-/// Whether `public` is a key `alg` signs with, by its `kty` and `crv` (RFC 7518 §6, RFC 8037 §2,
-/// RFC 8812 §3.1).
+/// Whether `public` is a key `alg` signs with, by its `kty` and, for a key type with curves, its
+/// `crv`. A `crv` on an `RSA` or `AKP` key is an extra member and ignored, as verification
+/// ignores it.
 fn fits(public: &Jwk, alg: JwsAlgorithm) -> bool {
-    match alg {
-        JwsAlgorithm::EdDSA => public.kty() == "OKP" && public.crv() == Some("Ed25519"),
-        JwsAlgorithm::ES256 => public.kty() == "EC" && public.crv() == Some("P-256"),
-        JwsAlgorithm::ES256K => public.kty() == "EC" && public.crv() == Some("secp256k1"),
-        JwsAlgorithm::ES384 => public.kty() == "EC" && public.crv() == Some("P-384"),
-        JwsAlgorithm::RS256 | JwsAlgorithm::PS256 => public.kty() == "RSA",
-    }
+    let (kty, crv) = alg.jwk_type();
+    public.kty() == kty && (crv.is_none() || public.crv() == crv)
 }
 
 impl<S> fmt::Debug for KeySigner<S> {

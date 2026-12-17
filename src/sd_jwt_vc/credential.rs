@@ -3,17 +3,18 @@
 use core::fmt;
 use core::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use crate::vc::Timestamp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::{
     ClaimPath, Disclosure, HashAlgorithm, KeyBinding, PathComponent, Processed, SdJwt,
-    SdJwtBuilder, SdJwtError,
+    SdJwtBuilder, SdJwtError, SdJwtJson,
 };
+use crate::cause::quoted;
 use crate::did::DidUrl;
-use crate::jose::{Jwk, JwsHeader, Signer};
+use crate::jose::{JsonJws, Jwk, JwsError, JwsHeader, Signer};
 use crate::resolver::{KeyReference, KeyReferenceError};
 use crate::status_list::Status;
 use crate::vc::JwtClaims;
@@ -274,21 +275,21 @@ impl SdJwtVcClaims {
 
     /// These claims with `iat`.
     #[must_use]
-    pub fn with_issued_at(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_issued_at(mut self, time: Timestamp) -> Self {
         self.iat = Some(JwtClaims::numeric_date(time));
         self
     }
 
     /// These claims with `nbf`.
     #[must_use]
-    pub fn with_not_before(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_not_before(mut self, time: Timestamp) -> Self {
         self.nbf = Some(JwtClaims::numeric_date(time));
         self
     }
 
     /// These claims with `exp`.
     #[must_use]
-    pub fn with_expires_at(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_expires_at(mut self, time: Timestamp) -> Self {
         self.exp = Some(JwtClaims::numeric_date(time));
         self
     }
@@ -387,7 +388,7 @@ pub enum SdJwtVcError {
     #[error("the issuer-signed JWT has no `typ`; `{TYP}` is required")]
     MissingTyp,
     /// The `typ` is neither `dc+sd-jwt` nor `vc+sd-jwt`.
-    #[error("header `typ` is {0:?}, not `{TYP}`")]
+    #[error("header `typ` is {}, not `{TYP}`", quoted(.0))]
     UnexpectedTyp(String),
     /// The `typ` is `vc+sd-jwt` and the payload has `@context` and no `vct`: a VCDM 2.0
     /// credential secured with SD-JWT (VC-JOSE-COSE), which
@@ -495,21 +496,21 @@ impl SdJwtVcBuilder {
 
     /// This builder with `iat`.
     #[must_use]
-    pub fn with_issued_at(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_issued_at(mut self, time: Timestamp) -> Self {
         self.claims = self.claims.with_issued_at(time);
         self
     }
 
     /// This builder with `nbf`.
     #[must_use]
-    pub fn with_not_before(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_not_before(mut self, time: Timestamp) -> Self {
         self.claims = self.claims.with_not_before(time);
         self
     }
 
     /// This builder with `exp`.
     #[must_use]
-    pub fn with_expires_at(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_expires_at(mut self, time: Timestamp) -> Self {
         self.claims = self.claims.with_expires_at(time);
         self
     }
@@ -620,10 +621,46 @@ impl SdJwtVcBuilder {
     /// [`SdJwtVcError::InvalidClaim`], [`SdJwtError::NotConcealable`], and the errors of
     /// [`SdJwtBuilder::sign`].
     pub async fn sign(self, signer: &dyn Signer) -> Result<SdJwtVc, SdJwtVcError> {
+        let mut header = JwsHeader::for_signer(signer).with_typ(TYP);
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        header.kid = kid.or(header.kid);
+        let sd_jwt = builder.sign(&header, signer).await?;
+        SdJwtVc::from_sd_jwt(sd_jwt)
+    }
+
+    /// The credential in the general JWS JSON Serialization (RFC 9901 §8.3), signed once with
+    /// each of `signers`: every signature under its signer's `alg`, `typ: dc+sd-jwt` and what
+    /// names that signer's key, as [`sign`](Self::sign) sets it. An issuer with a classic and
+    /// a post-quantum key signs one credential with both this way.
+    ///
+    /// A `kid` given to the builder names one key, so it is used with one signer only. Every
+    /// signer must name its key, by its `kid` or its certificate chain: a validator finds the
+    /// key of a signature in no other way. One signer gives the general syntax with one
+    /// signature; [`SdJwtJson::into_flattened`] makes it the flattened one.
+    ///
+    /// # Errors
+    ///
+    /// As [`sign`](Self::sign) and [`SdJwtBuilder::sign_json`]. [`SdJwtError::Format`] when the
+    /// builder was given a `kid` and there are several signers, when a signer names no key,
+    /// and when two signers name the same one. Nothing is signed then.
+    pub async fn sign_json(self, signers: &[&dyn Signer]) -> Result<SdJwtJson, SdJwtVcError> {
+        let (builder, kid) = self.into_sd_jwt_builder()?;
+        let headers = json_headers(signers, kid.as_deref(), TYP)?;
+        let signers: Vec<_> = headers.iter().zip(signers.iter().copied()).collect();
+        let sd_jwt = builder.sign_json(&signers).await?;
+        // The credential reads back under each signature alike: the headers differ in what
+        // names the key alone.
+        if let Some(first) = sd_jwt.signatures().first() {
+            SdJwtVc::from_sd_jwt(sd_jwt.member(first)?)?;
+        }
+        Ok(sd_jwt)
+    }
+
+    /// The claims, checked, in an [`SdJwtBuilder`] that conceals what this builder was told
+    /// to, and the `kid` this builder was given.
+    fn into_sd_jwt_builder(self) -> Result<(SdJwtBuilder, Option<String>), SdJwtVcError> {
         self.claims.check()?;
         self.check_concealed()?;
-        let mut header = JwsHeader::for_signer(signer).with_typ(TYP);
-        header.kid = self.kid.or(header.kid);
         let mut builder = SdJwtBuilder::new(self.claims.to_map())
             .with_decoys(self.decoys)
             .with_hash_algorithm(self.alg);
@@ -633,9 +670,50 @@ impl SdJwtVcBuilder {
         if let Some(salts) = self.salts {
             builder = builder.with_salt_generator(salts);
         }
-        let sd_jwt = builder.sign(&header, signer).await?;
-        SdJwtVc::from_sd_jwt(sd_jwt)
+        Ok((builder, self.kid))
     }
+}
+
+/// One protected header per signer for a credential in the JWS JSON Serialization: its `alg`,
+/// `typ` and what names its key ([`JwsHeader::for_signer`]). `kid`, the one given to a
+/// credential builder, replaces the `kid` of a single signer.
+///
+/// A validator finds the key of a signature by what its header names, so a signer that names
+/// none, with no `kid` and no certificate chain, is refused here, before anything is signed.
+pub(super) fn json_headers(
+    signers: &[&dyn Signer],
+    kid: Option<&str>,
+    typ: &str,
+) -> Result<Vec<JwsHeader>, SdJwtError> {
+    // Before any header is made: the count bounds the work of every check that follows.
+    if signers.len() > JsonJws::MAX_SIGNATURES {
+        return Err(JwsError::TooManySignatures {
+            count: signers.len(),
+            max: JsonJws::MAX_SIGNATURES,
+        }
+        .into());
+    }
+    if kid.is_some() && signers.len() > 1 {
+        return Err(SdJwtError::Format(format!(
+            "one `kid` was given for {} signers; each signature is named by its signer",
+            signers.len()
+        )));
+    }
+    signers
+        .iter()
+        .enumerate()
+        .map(|(index, signer)| {
+            let mut header = JwsHeader::for_signer(*signer).with_typ(typ);
+            header.kid = kid.map(str::to_owned).or(header.kid);
+            if header.kid.is_none() && !header.additional.contains_key("x5c") {
+                return Err(SdJwtError::Format(format!(
+                    "signer {index} names no key: it has no `kid` and no certificate chain, \
+                     and the builder was given no `kid`"
+                )));
+            }
+            Ok(header)
+        })
+        .collect()
 }
 
 impl fmt::Debug for SdJwtVcBuilder {

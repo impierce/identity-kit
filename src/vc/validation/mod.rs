@@ -15,7 +15,11 @@
 //!
 //! For a credential ([`JwtCredentialValidator`]):
 //!
-//! 1. The token is a compact JWS whose header names its key
+//! 1. The token is a compact JWS signed in an accepted algorithm
+//!    ([`CredentialValidationOptions::accepted_algorithms`]: every algorithm unless the options
+//!    list some), which is decided once the header is decoded: for a token in another
+//!    algorithm the `typ` and the claims of the payload are not read, no key is looked up and
+//!    nothing is verified ([`ValidationError::DisallowedAlgorithm`]). Its header names its key
 //!    ([`KeyReference::candidates`], with the issuer as `iss`, the first of them the resolver
 //!    handles): a `kid` that is a DID URL of the form `did:…#fragment`, a `#fragment` relative
 //!    to a DID issuer, an `x5c` certificate chain, a `kid` into the key set of an HTTPS issuer,
@@ -47,7 +51,9 @@
 //!    fails under [`StatusPolicy::Strict`] and is ignored otherwise.
 //!
 //! For a presentation ([`JwtPresentationValidator`]): the same for the presentation JWT, with
-//! the key resolved for [`KeyRole::Subject`] (`authentication`) and bound to the holder, plus the expected
+//! its own list of accepted algorithms
+//! ([`PresentationValidationOptions::accepted_algorithms`], which does not govern the
+//! credentials inside), the key resolved for [`KeyRole::Subject`] (`authentication`) and bound to the holder, plus the expected
 //! audience and nonce; then every credential it carries is validated as above, and its subject
 //! is checked against the holder per the [`SubjectHolderRelationship`]. A VCDM 1.1
 //! presentation (`typ` `JWT`, [`validate`](JwtPresentationValidator::validate)) carries
@@ -68,13 +74,12 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use chrono::{DateTime, TimeDelta, Utc};
-
 use crate::did::Did;
+use crate::jose::{AcceptedAlgorithms, JwsAlgorithm};
 pub use crate::resolver::{
     KeyReference, KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
 };
-use crate::vc::{Jwt, JwtClaims, TypedObject, claims};
+use crate::vc::{Jwt, JwtClaims, Timestamp, TypedObject, claims};
 
 pub(crate) mod credential;
 mod error;
@@ -377,20 +382,21 @@ pub enum SubjectHolderRelationship {
 /// ```
 /// use std::time::Duration;
 ///
-/// use chrono::{TimeZone as _, Utc};
+/// use identity_kit::vc::Timestamp;
 /// use identity_kit::vc::validation::TimeOptions;
 ///
-/// let fixed = TimeOptions::at(Utc.with_ymd_and_hms(2019, 11, 6, 0, 0, 0).unwrap())
+/// let fixed = TimeOptions::at("2019-11-06T00:00:00Z".parse::<Timestamp>()?)
 ///     .with_leeway(Duration::from_secs(60));
-/// assert_eq!(fixed.now().to_rfc3339(), "2019-11-06T00:00:00+00:00");
+/// assert_eq!(fixed.now().to_string(), "2019-11-06T00:00:00Z");
 /// assert_eq!(fixed.leeway, Duration::from_secs(60));
 /// assert!(TimeOptions::default().now() > fixed.now());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TimeOptions {
     /// The validation time; the current time when `None`.
-    pub now: Option<DateTime<Utc>>,
+    pub now: Option<Timestamp>,
     /// How far `nbf`, `exp` and `iat` may miss the validation time and still pass; zero by
     /// default.
     pub leeway: Duration,
@@ -398,7 +404,7 @@ pub struct TimeOptions {
 
 impl TimeOptions {
     /// Options validating at `now`.
-    pub fn at(now: DateTime<Utc>) -> Self {
+    pub fn at(now: Timestamp) -> Self {
         Self {
             now: Some(now),
             leeway: Duration::ZERO,
@@ -413,8 +419,13 @@ impl TimeOptions {
     }
 
     /// The validation time.
-    pub fn now(&self) -> DateTime<Utc> {
-        self.now.unwrap_or_else(Utc::now)
+    ///
+    /// # Panics
+    ///
+    /// Without a fixed time, when the system clock is set after year 9999, as
+    /// [`Timestamp::now`].
+    pub fn now(&self) -> Timestamp {
+        self.now.unwrap_or_else(Timestamp::now)
     }
 
     /// These options at the validation time they name now: a validation reads the clock
@@ -426,22 +437,15 @@ impl TimeOptions {
         }
     }
 
-    /// The leeway as a `chrono` delta, saturated.
-    fn delta(&self) -> TimeDelta {
-        TimeDelta::from_std(self.leeway).unwrap_or(TimeDelta::MAX)
-    }
-
     /// The validation time, and the earliest and latest times the leeway lets pass for it.
-    pub(crate) fn window(&self) -> (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) {
+    ///
+    /// The earliest is `None` when the leeway reaches before the range of `Timestamp`, so that
+    /// no expiry counts as passed; the latest saturates, as no time is after
+    /// [`Timestamp::MAX`].
+    pub(crate) fn window(&self) -> (Timestamp, Option<Timestamp>, Timestamp) {
         let now = self.now();
-        let delta = self.delta();
-        // A leeway past the range `chrono` represents saturates rather than overflowing.
-        let earliest = now
-            .checked_sub_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
-        let latest = now
-            .checked_add_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let earliest = now.checked_sub(self.leeway);
+        let latest = now.saturating_add(self.leeway);
         (now, earliest, latest)
     }
 
@@ -454,9 +458,9 @@ impl TimeOptions {
     /// [`ValidationError::IssuedInFuture`].
     pub fn check(
         &self,
-        not_before: Option<DateTime<Utc>>,
-        expires: Option<DateTime<Utc>>,
-        issued_at: Option<DateTime<Utc>>,
+        not_before: Option<Timestamp>,
+        expires: Option<Timestamp>,
+        issued_at: Option<Timestamp>,
     ) -> Result<(), ValidationError> {
         let (now, earliest, latest) = self.window();
         if let Some(not_before) = not_before
@@ -465,7 +469,7 @@ impl TimeOptions {
             return Err(ValidationError::NotYetValid { not_before, now });
         }
         if let Some(expired_at) = expires
-            && expired_at <= earliest
+            && earliest.is_some_and(|earliest| expired_at <= earliest)
         {
             return Err(ValidationError::Expired { expired_at, now });
         }
@@ -479,34 +483,30 @@ impl TimeOptions {
 
     /// Checks the registered time claims of `claims`: `nbf`, `exp` and `iat`.
     ///
+    /// A claim past the range of [`Timestamp`] counts as [`Timestamp::MAX`] when positive and
+    /// [`Timestamp::MIN`] when negative: an `exp` after year 9999 has not passed, an `nbf` or
+    /// `iat` after it is in the future, as the Token Status List check reads them too.
+    ///
     /// # Errors
     ///
-    /// As [`check`](Self::check), or [`ValidationError::Credential`] for a claim out of
-    /// range.
+    /// As [`check`](Self::check).
     pub fn check_claims(&self, claims: &JwtClaims) -> Result<(), ValidationError> {
         self.check(
-            timestamp(claims.nbf, "nbf")?,
-            timestamp(claims.exp, "exp")?,
-            timestamp(claims.iat, "iat")?,
+            claims.nbf.map(saturated),
+            claims.exp.map(saturated),
+            claims.iat.map(saturated),
         )
     }
 }
 
-/// The time a `NumericDate` claim names.
-fn timestamp(
-    value: Option<i64>,
-    claim: &'static str,
-) -> Result<Option<DateTime<Utc>>, ValidationError> {
-    value
-        .map(|value| {
-            JwtClaims::timestamp(value).ok_or_else(|| {
-                ValidationError::Credential(crate::vc::CredentialError::InvalidClaim {
-                    claim,
-                    reason: format!("{value} is out of range"),
-                })
-            })
-        })
-        .transpose()
+/// The time a `NumericDate` names, or the end of the range of [`Timestamp`] its sign points
+/// to when it is past it.
+pub(crate) fn saturated(numeric_date: i64) -> Timestamp {
+    JwtClaims::timestamp(numeric_date).unwrap_or(if numeric_date.is_negative() {
+        Timestamp::MIN
+    } else {
+        Timestamp::MAX
+    })
 }
 
 /// Options of [`JwtCredentialValidator`].
@@ -520,6 +520,16 @@ pub struct CredentialValidationOptions {
     /// Header `typ` values accepted besides the profile's own (`JWT` for VCDM 1.1, `vc+jwt`
     /// for VCDM 2.0); none by default. A token without `typ` is always accepted.
     pub additional_typ: BTreeSet<String>,
+    /// The algorithms the credential JWT may be signed in, by its issuer; every algorithm by
+    /// default. A credential signed in another one fails with
+    /// [`ValidationError::DisallowedAlgorithm`]: its claims are not read, its key not resolved
+    /// and its signature not verified.
+    ///
+    /// The list governs the signature of the credential and no other. The token a status
+    /// check fetches is signed by its own party and held to the list of that check (for a
+    /// Token Status List, `StatusListCheck::with_accepted_algorithms`); a presentation and a
+    /// key binding JWT have the lists of their own options.
+    pub accepted_algorithms: AcceptedAlgorithms,
 }
 
 impl CredentialValidationOptions {
@@ -548,6 +558,17 @@ impl CredentialValidationOptions {
         self.additional_typ.insert(typ.into());
         self
     }
+
+    /// These options accepting a credential JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it. It governs the signature of the
+    /// credential alone; see [`accepted_algorithms`](Self::accepted_algorithms).
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
 }
 
 /// Options of [`JwtPresentationValidator`].
@@ -571,6 +592,27 @@ pub struct PresentationValidationOptions {
     /// without `typ` is always accepted. The credentials' own are
     /// [`CredentialValidationOptions::additional_typ`].
     pub additional_typ: BTreeSet<String>,
+    /// The algorithms the presentation JWT may be signed in, by its holder; every algorithm by
+    /// default. A presentation signed in another one fails with
+    /// [`ValidationError::DisallowedAlgorithm`]: its claims are not read, the holder's key not
+    /// resolved and the signature not verified.
+    ///
+    /// The list governs the signature of the presentation alone. The credentials inside are
+    /// signed by their issuers and held to
+    /// [`CredentialValidationOptions::accepted_algorithms`] of
+    /// [`credentials`](Self::credentials); the key binding JWT of an enveloped credential
+    /// secured with SD-JWT is signed by the holder's key of that credential and held to the
+    /// list of the `key_binding` options (`KeyBindingOptions::accepted_algorithms`, with the
+    /// `sd-jwt` feature); a status list token is held to the list of its status check. A list
+    /// set here and nowhere else leaves all of them unrestricted.
+    ///
+    /// A verifier that announces one list for all of them hands it to
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials):
+    /// the `alg_values` of the `jwt_vc_json` format of OpenID4VP (Appendix B.1.3.1) is one
+    /// list, which the `alg` of the presented credential or presentation must match. The lists
+    /// are apart here because the parties are, and because OpenID4VP announces them apart for
+    /// SD-JWT, as `sd-jwt_alg_values` and `kb-jwt_alg_values`.
+    pub accepted_algorithms: AcceptedAlgorithms,
     /// The key binding every enveloped credential secured with SD-JWT must prove, if any
     /// is required; none by default, since the presentation JWT already proves holder
     /// control. See [`JwtPresentationValidator::validate_v2`].
@@ -642,6 +684,48 @@ impl PresentationValidationOptions {
         self
     }
 
+    /// These options accepting a presentation JWT signed in one of `algorithms` only: an
+    /// array, a slice or a `Vec` of them, none at all when it is empty, or an
+    /// [`AcceptedAlgorithms`] ([`AcceptedAlgorithms::any`] lifts the restriction). The list
+    /// replaces the one set before; it is not added to it.
+    ///
+    /// It governs the signature of the presentation alone: the credentials it carries and
+    /// their key binding JWTs are not held to it. See
+    /// [`accepted_algorithms`](Self::accepted_algorithms) for the options that govern those,
+    /// and
+    /// [`with_accepted_algorithms_for_presentation_and_credentials`](Self::with_accepted_algorithms_for_presentation_and_credentials)
+    /// for one list for all of them.
+    #[must_use]
+    pub fn with_accepted_algorithms(mut self, algorithms: impl Into<AcceptedAlgorithms>) -> Self {
+        self.accepted_algorithms = algorithms.into();
+        self
+    }
+
+    /// These options with one list of accepted `algorithms` for the presentation JWT, for
+    /// every credential it carries and, with the `sd-jwt` feature, for the key binding JWT of
+    /// a credential secured with SD-JWT: it sets
+    /// [`accepted_algorithms`](Self::accepted_algorithms), the list of
+    /// [`credentials`](Self::credentials) and the list of the `key_binding` options, when
+    /// there are any. Each list is replaced, not added to.
+    ///
+    /// Call it after `with_credentials` and `with_key_binding`: those replace the options this
+    /// has set a list on, with whatever list theirs carry. The token a status check fetches is
+    /// not covered; its list is the check's own.
+    #[must_use]
+    pub fn with_accepted_algorithms_for_presentation_and_credentials(
+        mut self,
+        algorithms: impl Into<AcceptedAlgorithms>,
+    ) -> Self {
+        let algorithms = algorithms.into();
+        self.credentials.accepted_algorithms = algorithms.clone();
+        #[cfg(feature = "sd-jwt")]
+        if let Some(key_binding) = &mut self.key_binding {
+            key_binding.accepted_algorithms = algorithms.clone();
+        }
+        self.accepted_algorithms = algorithms;
+        self
+    }
+
     /// These options requiring `key_binding` of every enveloped credential secured with
     /// SD-JWT.
     #[cfg(feature = "sd-jwt")]
@@ -660,6 +744,20 @@ impl PresentationValidationOptions {
     pub fn with_key_binding_policy(mut self, policy: crate::sd_jwt_vc::KeyBindingPolicy) -> Self {
         self.key_binding_policy = policy;
         self
+    }
+}
+
+/// Refuses a signature in `alg` unless `accepted` lists it, or lists nothing in particular.
+/// The validators call it once the header is decoded, before they read the payload or resolve
+/// a key for the signature.
+pub(crate) fn check_algorithm(
+    alg: JwsAlgorithm,
+    accepted: &AcceptedAlgorithms,
+) -> Result<(), ValidationError> {
+    if accepted.accepts(alg) {
+        Ok(())
+    } else {
+        Err(ValidationError::DisallowedAlgorithm(alg))
     }
 }
 

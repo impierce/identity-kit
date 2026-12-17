@@ -3,6 +3,7 @@
 [![QA](https://github.com/impierce/identity-kit/actions/workflows/qa.yml/badge.svg)](https://github.com/impierce/identity-kit/actions/workflows/qa.yml)
 [![Coverage](https://codecov.io/gh/impierce/identity-kit/graph/badge.svg)](https://codecov.io/gh/impierce/identity-kit)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/impierce/identity-kit/badge)](https://scorecard.dev/viewer/?uri=github.com/impierce/identity-kit)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15840/badge)](https://www.bestpractices.dev/projects/15840)
 [![crates.io](https://img.shields.io/crates/v/identity-kit.svg)](https://crates.io/crates/identity-kit)
 [![docs.rs](https://img.shields.io/docsrs/identity-kit)](https://docs.rs/identity-kit)
 [![License](https://img.shields.io/crates/l/identity-kit.svg)](https://github.com/impierce/identity-kit/blob/HEAD/LICENSE)
@@ -17,7 +18,7 @@ Add it to a project with `cargo add identity-kit`. The API reference is on [docs
 
 - ✅ `Did`, `DidUrl` and `DidMethod` parsing and validation per [W3C DID Core](https://www.w3.org/TR/did-core/)
 - ✅ `DidDocument` data model and [DID Resolution](https://www.w3.org/TR/did-resolution/) types
-- ✅ JWK and compact JWS ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) with EdDSA, ECDSA and RSA verification
+- ✅ JWK, compact JWS and the JWS JSON Serialization with several signatures ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) with EdDSA, ECDSA, RSA and ML-DSA ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) verification
 - ✅ Compact JWE ([RFC 7516](https://www.rfc-editor.org/rfc/rfc7516)) with ECDH-ES on P-256 and AES-GCM, for the encrypted responses the [OpenID4VC High Assurance Interoperability Profile](https://openid.net/specs/openid4vc-high-assurance-interoperability-profile-1_0.html) requires
 - ✅ `KeyStore` trait designed for remote signers, with in-memory and file-based backends
 - ✅ PKCS#11 key store backend, tested against SoftHSM2
@@ -48,16 +49,17 @@ All features are additive; the lower layer (`did`, `jose`, `keys`, `identity`, `
 | `local-network` |  | Development and tests only: `ReqwestClient::builder` with opt-ins to reach loopback and private addresses over `http`; implies `reqwest` |
 | `secp256k1`      |   ✅    | ES256K signatures and `secp256k1` keys, via `k256`                                       |
 | `rsa`            |         | RS256 and PS256 signature verification with keys of 2048 bits or more, via `rsa`         |
+| `ml-dsa`         |   ✅    | ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures and `AKP` keys (RFC 9964), via `ml-dsa`    |
 | `software`       |   ✅    | `SoftwareKeyStore`: private keys in a JWK set file                                       |
 | `in-memory`      |         | `InMemoryKeyStore`: keys in memory, optionally derived from a seed                       |
 | `pkcs11`         |         | `Pkcs11KeyStore`: keys in a PKCS#11 module (an HSM, SoftHSM2), via `cryptoki` and `tokio`'s blocking pool |
-| `vc`             |   ✅    | Verifiable credentials and presentations as JWTs (`vc`); pulls in `chrono`               |
+| `vc`             |   ✅    | Verifiable credentials and presentations as JWTs (`vc`); pulls in `time`                  |
 | `status-list`    |   ✅    | The IETF Token Status List for JWT and SD-JWT credentials (`status_list`); implies `vc`, pulls in `miniz_oxide` |
 | `sd-jwt`         |   ✅    | SD-JWT, SD-JWT VC and `vc+sd-jwt` credentials (`sd_jwt_vc`); implies `vc` and `status-list` |
 | `domain-linkage` |   ✅    | DIF Well Known DID Configuration (`domain_linkage`); implies `vc` and `did-web`          |
 | `linked-vp`      |   ✅    | DIF Linked Verifiable Presentation (`linked_vp`); implies `vc` and `did-web`             |
 | `jwks`           |         | `resolver::JwksResolver`: the keys of an HTTPS issuer from its JWT VC issuer metadata; implies `did-web` |
-| `x509`           |         | `resolver::X509Resolver`: the key of an `x5c` certificate chain validated against your trust anchors, as HAIP requires; pulls in `rustls-webpki` and `x509-cert` |
+| `x509`           |         | `resolver::X509Resolver`: the key of an `x5c` certificate chain validated against your trust anchors, as HAIP requires, with ML-DSA certificates (RFC 9881) when `ml-dsa` is on; pulls in `rustls-webpki` and `x509-cert` |
 | `jwe`            |         | `jose::CompactJwe`: JWE with ECDH-ES on P-256 and AES-GCM, for encrypted responses; pulls in `aes-gcm` |
 | `utoipa`         |         | OpenAPI schemas (`utoipa::ToSchema`) for `DidDocument`, `VerificationMethod`, `Service`, `Jwk`, `JwsAlgorithm`, `Credential`, `Presentation`, `CredentialV2`, `PresentationV2`, `EnvelopedVc`, `EnvelopedVp`, `DomainLinkageConfiguration`, `ClaimPath`, `Jwt`, `SdJwt`, `TypeMetadata` and `StatusType` |
 | `test-vectors`   |         | `keys::testsuite`, the behavioural suite every key store must pass, and `vectors`, the specification vectors |
@@ -71,8 +73,8 @@ The crate ships vendor-neutral backends; a cloud KMS or HSM backend implements t
 
 | Backend            | Feature     | Keys live in                           | Generates | Deletes | Signs with                              |
 | ------------------ | ----------- | -------------------------------------- | :-------: | :-----: | --------------------------------------- |
-| `InMemoryKeyStore` | `in-memory` | Process memory, zeroized on drop       |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`)      |
-| `SoftwareKeyStore` | `software`  | A private JWK set file, permission-checked, atomically rewritten |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`)      |
+| `InMemoryKeyStore` | `in-memory` | Process memory, zeroized on drop       |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`), ML-DSA-44/65/87 (`ml-dsa`) |
+| `SoftwareKeyStore` | `software`  | A private JWK set file, permission-checked, atomically rewritten |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`), ML-DSA-44/65/87 (`ml-dsa`) |
 | `Pkcs11KeyStore`   | `pkcs11`    | A PKCS#11 token: an HSM, a smart card, SoftHSM2 | ✅ unless write-protected | ✅ unless write-protected | What the module offers: EdDSA, ES256, ES256K (`secp256k1`), RS256 or PS256 |
 
 Neither software backend signs with RSA: see [ADR 0001](https://github.com/impierce/identity-kit/blob/HEAD/docs/adr/0001-rsa-verification-only.md); the PKCS#11 backend signs RSA in the module.

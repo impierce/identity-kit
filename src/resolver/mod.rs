@@ -63,6 +63,12 @@
 //! `X509Certificate` reads; an `iss` claim binds only as an `https` URL whose host is a DNS
 //! name of that certificate. An issuer signs with
 //! [`CertifiedSigner`](crate::jose::CertifiedSigner), which puts its chain in the header.
+//! A Wallet selects the credentials that answer an `aki` trusted authorities query of OpenID4VP
+//! §6.1.1.1 with `X509Certificate::chain_matches_authority_key_identifiers`, which reads the
+//! chain without validating it.
+//!
+//! With the `ml-dsa` feature too, a certificate of the chain may carry an ML-DSA key and be
+//! signed with ML-DSA (RFC 9881); the key of an ML-DSA leaf is an `AKP` key.
 //!
 //! # Plain JWTs
 //!
@@ -166,10 +172,12 @@ pub use jwt::{
     IssuerBinding, JwtValidationError, JwtValidationOptions, JwtValidator, ValidatedJwt,
 };
 pub use key::{
-    CompositeKeyResolver, DocumentKeyResolver, JwkResolver, KeyReference, KeyReferenceError,
-    KeyResolutionError, KeyResolver, KeyRole,
+    CompositeKeyResolver, DocumentKeyResolver, IssuerPath, JwkResolver, KeyReference,
+    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
 };
 pub(crate) use key::{JwsKeyError, resolve_jws_key};
+#[cfg(feature = "sd-jwt")]
+pub(crate) use key::{header_leaf_and_key_set, resolve_header_key};
 pub use producer::{DidProducer, Hosting, MethodCapabilities, ProduceError};
 pub use registry::{Resolver, ResolverBuilder};
 #[cfg(feature = "x509")]

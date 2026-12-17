@@ -22,7 +22,7 @@ use identity_kit::did::{
     ResolutionMetadata, ResolutionOptions, ResolutionResult, Service, VerificationMaterial,
     VerificationMethod, VerificationRelationship,
 };
-use identity_kit::jose::{Jwk, JwkError};
+use identity_kit::jose::{Jwk, JwkError, KeyType};
 use identity_kit::resolver::{
     DereferenceError, Dereferenced, DidProducer, DidResolver, DocumentCache, Hosting,
     MethodCapabilities, ProduceError, Resolver, ResolverBuilder,
@@ -1240,6 +1240,20 @@ async fn producer_makes_documents_the_resolver_serves() {
             .starts_with("invalid parameters: not a method-specific id: ")
     );
     assert!(error.source().unwrap().is::<identity_kit::did::DidError>());
+}
+
+#[test]
+fn a_method_accepts_every_key_type_but_the_ones_it_refuses() {
+    let capabilities =
+        MethodCapabilities::new(Hosting::Embedded).with_refused_key_types(&[KeyType::Akp]);
+
+    assert_eq!(
+        (
+            capabilities.accepts(KeyType::Akp),
+            capabilities.accepts(KeyType::P256)
+        ),
+        (false, true)
+    );
 }
 
 #[test]
