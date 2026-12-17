@@ -1440,15 +1440,27 @@ async fn generated_ml_dsa_keys_are_persisted_with_priv() {
     let path = dir.path().join("keys.json");
     let store = SoftwareKeyStore::create(&path).unwrap();
 
-    store
+    let key = store
         .generate(spec(KeyType::Akp, JwsAlgorithm::MlDsa44))
         .await
         .unwrap();
+    let public = store.public_jwk(&key).await.unwrap();
 
     let file = file_json(&path);
     let mut members: Vec<_> = file["keys"][0].as_object().unwrap().keys().collect();
     members.sort();
     assert_eq!(members, ["alg", "kid", "kty", "priv", "pub"]);
+
+    // `priv` is the seed of that key: the reopened store signs with it.
+    let reopened = SoftwareKeyStore::open(&path).unwrap();
+    let signature = reopened
+        .sign(&key, JwsAlgorithm::MlDsa44, b"data")
+        .await
+        .unwrap();
+    assert_eq!(
+        DefaultVerifier.verify(JwsAlgorithm::MlDsa44, b"data", &signature, &public),
+        Ok(())
+    );
 }
 
 #[cfg(feature = "ml-dsa")]

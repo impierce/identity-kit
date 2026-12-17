@@ -673,6 +673,26 @@ async fn key_of_another_did_is_refused_before_resolving_it() {
     assert_eq!(documents.calls.load(Ordering::SeqCst), 0);
 }
 
+/// A certificate chain beside the `kid` sends the resolver to no DID document, so the `kid` is
+/// the reference checked against the linking DID.
+#[tokio::test]
+async fn a_chain_beside_the_kid_leaves_the_kid_to_check() {
+    let holder = holder();
+    let claims = builder(&holder).jwt_claims().unwrap();
+    let mut header = JwsHeader::new(JwsAlgorithm::EdDSA)
+        .with_typ("JWT")
+        .with_kid(holder.kid.as_str());
+    // An empty `SEQUENCE`: the DID resolver reads no chain.
+    header.additional.insert("x5c".to_owned(), json!(["MAA="]));
+    let jwt = Jwt::sign(&header, &claims, &holder.signer).await.unwrap();
+
+    let decoded = did_key_validator()
+        .validate(&jwt, &holder.did, &options())
+        .await
+        .unwrap();
+    assert_eq!(decoded.holder(), Some(&Uri::from(holder.did.clone())));
+}
+
 #[tokio::test]
 async fn embedded_key_must_be_the_did_jwk_of_the_holder() {
     let signer = Ed25519Signer::rfc8037();
