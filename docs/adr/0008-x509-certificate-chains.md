@@ -103,14 +103,16 @@ anchor merely because it is included there)". It adds three things that shape th
 
 6. **The verifier's resolvers choose the mechanism.** `KeyReference::candidates` lists every
    reference a header makes, and a validator takes the first its resolver handles
-   (`KeyResolutionError::Unsupported` moves on, any other error ends the search). A verifier
+   (`KeyResolutionError::Unsupported` moves on, as does `KeyResolutionError::Refused` since ADR
+   0010; any other error ends the search). A verifier
    configured with `X509Resolver` alone is a HAIP verifier; one with `JwksResolver` alone
    ignores chains. `from_jws` stays the first candidate.
    The choice is per verifier, not per issuer: a verifier with both resolvers accepts an
    issuer's `iss` under a chain that names its host as well as under its published key set,
    so every trust anchor can speak for every host it certifies. A verifier that must hold one
    issuer to one mechanism (SD-JWT VC §3.5, Security Considerations) validates with the
-   resolver for that mechanism alone.
+   resolver for that mechanism alone. ADR 0010 replaces that advice: a `PolicyKeyResolver`
+   holds each issuer to the mechanisms and trust anchors its policy allows.
 
 7. **A chain is tried before the issuer's key set and before a key by value.** The order
    becomes: DID URL `kid`, `x5c`, `kid` with an HTTPS `iss`, `jwk`, `jku`. HAIP credentials

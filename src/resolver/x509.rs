@@ -135,10 +135,12 @@ const ML_DSA: [&str; 3] = [
 /// Every CA under the trust anchors is trusted to certify the names it puts in a leaf, the
 /// subject included: name constraints restrict DNS names in the Subject Alternative Name
 /// extension, not a common name. Which mechanism verifies a token also follows from what the
-/// token carries, a chain or a `kid`, whenever the application configures resolvers for both;
-/// an application that must pin one mechanism per issuer (SD-JWT VC §3.5 asks that an
-/// attacker cannot choose it) checks the `KeyReference` the validator returns, or gives each
-/// issuer's tokens a validator with the one resolver.
+/// token carries, a chain or a `kid`, whenever the application configures resolvers for both,
+/// and every trust anchor speaks for every issuer. SD-JWT VC (Security Considerations) asks
+/// that an attacker cannot choose the mechanism, and §3.5 that a chain lead to "a trust anchor
+/// permitted for the Issuer according to policy": an application holds each issuer to its
+/// mechanisms and anchors with a [`PolicyKeyResolver`](super::PolicyKeyResolver), giving
+/// [`IssuerPolicy`](super::IssuerPolicy) an `X509Resolver` per set of anchors (ADR 0010).
 ///
 /// # Time
 ///
