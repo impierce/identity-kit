@@ -491,7 +491,7 @@ fn reads_a_certificate() {
     assert!(leaf.uris().is_empty());
     // 1970-01-01T00:00:01Z to 2969-05-03T00:00:01Z.
     assert_eq!((leaf.not_before(), leaf.not_after()), (1, 31_536_000_001));
-    assert!(!leaf.is_ca() && !leaf.is_self_issued());
+    assert!(!leaf.is_ca() && !leaf.is_self_issued() && !leaf.is_self_signed());
     assert_eq!(leaf.public_key().unwrap(), certified.key);
     {
         use sha2::Digest as _;
@@ -505,7 +505,8 @@ fn reads_a_certificate() {
     let intermediate = X509Certificate::from_der(&certified.chain[1]).unwrap();
     let root = X509Certificate::from_der(&certified.anchor).unwrap();
     assert!(intermediate.is_ca() && !intermediate.is_self_issued());
-    assert!(root.is_ca() && root.is_self_issued());
+    assert!(!intermediate.is_self_signed());
+    assert!(root.is_ca() && root.is_self_issued() && root.is_self_signed());
     assert_eq!(leaf.issuer(), intermediate.subject());
     assert_eq!(intermediate.issuer(), root.subject());
     assert!(leaf.authority_key_identifier().is_some());
@@ -634,7 +635,8 @@ fn reads_a_p384_key() {
         root.subject(),
         "CN=ISRG Root X2,O=Internet Security Research Group,C=US"
     );
-    assert!(root.is_ca() && root.is_self_issued());
+    // Signed with ECDSA on P-384 and SHA-384 by its own key.
+    assert!(root.is_ca() && root.is_self_issued() && root.is_self_signed());
     assert_eq!(
         (root.not_before(), root.not_after()),
         (
@@ -799,9 +801,16 @@ fn validates_a_chain_to_the_key_of_its_leaf() {
 #[test]
 fn haip_refuses_a_self_signed_signer() {
     let certified = certified();
-    // The root signs for itself: self-signed, even though it is trusted.
+    // The root signs for itself: self-signed, even though it is trusted, alone or with
+    // certificates after it.
     assert!(matches!(
         resolver(&certified).validate(std::slice::from_ref(&certified.anchor), DEFAULT_TIME),
+        Err(X509Error::SelfSigned)
+    ));
+    let mut first = certified.chain.clone();
+    first.insert(0, certified.anchor.clone());
+    assert!(matches!(
+        resolver(&certified).validate(&first, DEFAULT_TIME),
         Err(X509Error::SelfSigned)
     ));
     // A root the verifier does not trust is not an anchor because the token carries it.
@@ -812,6 +821,76 @@ fn haip_refuses_a_self_signed_signer() {
         untrusting.validate(&with_root, DEFAULT_TIME),
         Err(X509Error::PathValidation(_))
     ));
+}
+
+/// HAIP forbids a self-signed leaf, which RFC 5280 §3.2 tells from a self-issued one: a
+/// certificate is self-issued when its subject is its issuer, and self-signed when it is
+/// self-issued and its signature verifies with its own key. A CA may name the certificates it
+/// issues after itself. The leaf of x509-limbo's `rfc5280::nc::excluded-self-issued-leaf` is
+/// one: its subject and its issuer are `CN=not-example.com`, the name of the intermediate CA
+/// that signed it.
+#[test]
+fn a_leaf_named_like_its_ca_is_not_self_signed() {
+    let testcase = testcase("rfc5280::nc::excluded-self-issued-leaf");
+    let (leaf, ca) = (
+        der(&testcase.peer_certificate),
+        der(&testcase.untrusted_intermediates[0]),
+    );
+    let certificate = X509Certificate::from_der(&leaf).unwrap();
+    assert!(certificate.is_self_issued() && !certificate.is_self_signed());
+    assert!(!certificate.is_ca());
+    assert_eq!(
+        certificate.issuer(),
+        X509Certificate::from_der(&ca).unwrap().subject()
+    );
+
+    // `rustls-webpki` builds the path from it to the CA it is named after, with that CA as the
+    // trust anchor, whether the chain carries the CA or not.
+    let under_ca = X509Resolver::new([ca.clone()]).unwrap();
+    let key = certificate.public_key().unwrap();
+    for chain in [vec![leaf.clone()], vec![leaf.clone(), ca.clone()]] {
+        assert_eq!(under_ca.validate(&chain, DEFAULT_TIME).unwrap(), key);
+    }
+
+    // Without that anchor, path validation refuses it, not the rule on self-signed leaves:
+    // under the suite's root, whose name constraints the leaf's name violates, and under a
+    // root of another name, which issued neither.
+    let error = testcase.validate().unwrap_err();
+    assert!(
+        matches!(error, X509Error::PathValidation(_))
+            && error.to_string().contains("NameConstraintViolation"),
+        "{error}"
+    );
+    let untrusting = X509Resolver::new([STANDARD.decode(ISRG_ROOT_X2).unwrap()]).unwrap();
+    let error = untrusting.validate(&[leaf, ca], DEFAULT_TIME).unwrap_err();
+    assert!(
+        matches!(error, X509Error::PathValidation(_))
+            && error.to_string().contains("UnknownIssuer"),
+        "{error}"
+    );
+}
+
+/// Whether a certificate is self-signed is checked as path validation checks a signature: by
+/// the algorithm the certificate names for it. The suite's root names `ecdsa-with-SHA256`;
+/// named `ecdsa-with-SHA384` after its `TBSCertificate`, where the signature does not cover
+/// the name, it is still self-issued, but its signature no longer verifies with its own key.
+#[test]
+fn a_self_signed_certificate_verifies_by_the_algorithm_it_names() {
+    // `ecdsa-with-SHA256` (RFC 5758 §3.2), 1.2.840.10045.4.3.2, as an OID TLV.
+    const ECDSA_WITH_SHA256: [u8; 10] =
+        [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let root = certified().anchor;
+    assert!(X509Certificate::from_der(&root).unwrap().is_self_signed());
+    let mut renamed = root.clone();
+    // The last occurrence: the `signatureAlgorithm` that follows the `TBSCertificate`.
+    let at = renamed
+        .windows(ECDSA_WITH_SHA256.len())
+        .rposition(|window| window == ECDSA_WITH_SHA256)
+        .unwrap();
+    // 1.2.840.10045.4.3.3, `ecdsa-with-SHA384`.
+    renamed[at + ECDSA_WITH_SHA256.len() - 1] = 0x03;
+    let renamed = X509Certificate::from_der(&renamed).unwrap();
+    assert!(renamed.is_self_issued() && !renamed.is_self_signed());
 }
 
 /// HAIP also forbids an issuer to put the trust anchor in `x5c`. A verifier cannot enforce

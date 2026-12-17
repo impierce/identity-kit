@@ -69,9 +69,12 @@ const ML_DSA: [&str; 3] = [
 ///
 /// 1. The chain has at least one and at most [`MAX_CHAIN_LENGTH`](Self::MAX_CHAIN_LENGTH)
 ///    certificates.
-/// 2. Every certificate of the chain reads as one, and the leaf is not self-issued (its
-///    subject is not its issuer), which HAIP requires of every `x5c` it defines: "The X.509
-///    certificate signing the request MUST NOT be self-signed." A `keyUsage` extension is
+/// 2. Every certificate of the chain reads as one, and the leaf is not self-signed, which
+///    HAIP requires of every `x5c` it defines: "The X.509 certificate signing the request MUST
+///    NOT be self-signed." Self-signed is meant as RFC 5280 §3.2 has it: the leaf is
+///    self-issued (its subject is its issuer) and its signature verifies with the key it
+///    holds. A self-issued leaf that another key signed, a CA that names what it issues after
+///    itself, goes on to path building like any other. A `keyUsage` extension is
 ///    read as DER has it: one with a bit set among the unused bits of its BIT STRING (X.690
 ///    §11.2.1), or after `decipherOnly`, the last bit RFC 5280 defines, does not read, in a
 ///    certificate of the chain or in a trust anchor.
@@ -262,7 +265,7 @@ impl X509Resolver {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let leaf = &certificates[0];
-        if leaf.is_self_issued() {
+        if leaf.is_self_signed() {
             return Err(X509Error::SelfSigned);
         }
 
@@ -545,6 +548,56 @@ impl SignatureVerificationAlgorithm for MlDsaSignature {
     }
 }
 
+/// Who issued a certificate, as RFC 5280 §3.2 tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Issuance {
+    /// A CA of another name.
+    Other,
+    /// A CA of the subject's own name, with another key: self-issued.
+    SelfIssued,
+    /// The subject, with its own key: self-issued and self-signed.
+    SelfSigned,
+}
+
+/// Whether `certificate`'s signature verifies with the key it holds itself, as `rustls-webpki`
+/// verifies one certificate's signature with another's key: by the algorithm of
+/// [`SIGNATURE_ALGORITHMS`] whose identifiers are, octet for octet, the content of the
+/// certificate's signature algorithm and of its key's algorithm. With no such algorithm the
+/// signature verifies with nothing, so no path can rest on it either.
+fn signed_by_own_key(certificate: &Certificate) -> Result<bool, x509_cert::der::Error> {
+    // The content of an `AlgorithmIdentifier`: its OID and its parameters, if any, without the
+    // SEQUENCE around them.
+    fn content(
+        identifier: &x509_cert::spki::AlgorithmIdentifierOwned,
+    ) -> Result<Vec<u8>, x509_cert::der::Error> {
+        let mut content = identifier.oid.to_der()?;
+        if let Some(parameters) = &identifier.parameters {
+            content.extend(parameters.to_der()?);
+        }
+        Ok(content)
+    }
+    let tbs = certificate.tbs_certificate();
+    let key = tbs.subject_public_key_info();
+    let signature_algorithm = content(certificate.signature_algorithm())?;
+    let key_algorithm = content(&key.algorithm)?;
+    let message = tbs.to_der()?;
+    Ok(SIGNATURE_ALGORITHMS
+        .iter()
+        .filter(|algorithm| {
+            algorithm.signature_alg_id().as_ref() == signature_algorithm
+                && algorithm.public_key_alg_id().as_ref() == key_algorithm
+        })
+        .any(|algorithm| {
+            algorithm
+                .verify_signature(
+                    key.subject_public_key.raw_bytes(),
+                    &message,
+                    certificate.signature().raw_bytes(),
+                )
+                .is_ok()
+        }))
+}
+
 /// Accepts any extended key usage, and a certificate without one: the specifications that
 /// use `x5c` here define none.
 struct AnyExtendedKeyUsage;
@@ -597,7 +650,7 @@ pub struct X509Certificate {
     alternative_names: BTreeSet<Vec<u8>>,
     issuer: String,
     issuer_der: Vec<u8>,
-    self_issued: bool,
+    issuance: Issuance,
     ca: bool,
     dns_names: Vec<String>,
     uris: Vec<String>,
@@ -678,6 +731,13 @@ impl X509Certificate {
         let ca = tbs
             .get_extension::<BasicConstraints>()?
             .is_some_and(|(_, constraints)| constraints.ca);
+        let issuance = if tbs.subject().to_der()? != tbs.issuer().to_der()? {
+            Issuance::Other
+        } else if signed_by_own_key(&certificate)? {
+            Issuance::SelfSigned
+        } else {
+            Issuance::SelfIssued
+        };
         let seconds = |time: x509_cert::time::Time| {
             i64::try_from(time.to_unix_duration().as_secs()).unwrap_or(i64::MAX)
         };
@@ -688,7 +748,7 @@ impl X509Certificate {
             alternative_names,
             issuer: tbs.issuer().to_string(),
             issuer_der: tbs.issuer().to_der()?,
-            self_issued: tbs.subject().to_der()? == tbs.issuer().to_der()?,
+            issuance,
             ca,
             dns_names,
             uris,
@@ -742,10 +802,17 @@ impl X509Certificate {
         &self.issuer
     }
 
-    /// Whether the subject and the issuer are the same name: a self-signed certificate, or
-    /// one a CA issued to itself.
+    /// Whether the subject and the issuer are the same name (RFC 5280 §3.2): a self-signed
+    /// certificate, one a CA issued to itself, or one a CA issued under its own name.
     pub fn is_self_issued(&self) -> bool {
-        self.self_issued
+        self.issuance != Issuance::Other
+    }
+
+    /// Whether the certificate is self-signed (RFC 5280 §3.2): self-issued, and its signature
+    /// verifies with the key it holds, by one of the algorithms a path may be signed with
+    /// ([`X509Resolver`]). A self-issued certificate that another key signed is not.
+    pub fn is_self_signed(&self) -> bool {
+        self.issuance == Issuance::SelfSigned
     }
 
     /// Whether the `basicConstraints` extension says the subject is a CA.
@@ -1072,9 +1139,9 @@ pub enum X509Error {
     /// The PEM text does not hold certificates.
     #[error("invalid PEM: {0}")]
     InvalidPem(String),
-    /// The first certificate is self-issued: its subject is its issuer, as in a self-signed
-    /// certificate. HAIP forbids it, and a certificate is not a trust anchor because a token
-    /// carries it.
+    /// The first certificate is self-signed (RFC 5280 §3.2): its subject is its issuer, and
+    /// its signature verifies with its own key. HAIP forbids it, and a certificate is not a
+    /// trust anchor because a token carries it.
     #[error("the signing certificate is self-signed")]
     SelfSigned,
     /// The validation time is before the Unix epoch.
@@ -1205,7 +1272,7 @@ mod tests {
             alternative_names: BTreeSet::new(),
             issuer: "CN=ca".to_owned(),
             issuer_der: Vec::new(),
-            self_issued: false,
+            issuance: Issuance::Other,
             ca: false,
             dns_names: dns_names.iter().map(|&name| name.to_owned()).collect(),
             uris: uris.iter().map(|&uri| uri.to_owned()).collect(),

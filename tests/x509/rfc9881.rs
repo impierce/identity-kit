@@ -871,6 +871,8 @@ fn rfc9881_example_certificates_read_as_ca_certificates() {
         let certificate = X509Certificate::from_der(&der(pem)).unwrap();
         assert_eq!(certificate.subject(), "CN=LAMPS WG,O=IETF");
         assert!(certificate.is_ca() && certificate.is_self_issued());
+        // Signed with ML-DSA by its own key, which only the `ml-dsa` feature verifies.
+        assert_eq!(certificate.is_self_signed(), cfg!(feature = "ml-dsa"));
         // 2020-02-03T04:32:10Z to 2040-01-29T04:32:10Z.
         assert_eq!(certificate.not_before(), 1_580_704_330);
         assert_eq!(certificate.not_after(), 2_211_424_330);
