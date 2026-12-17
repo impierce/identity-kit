@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/impierce/identity-kit/compare/v0.7.0...v0.7.1) - 2026-12-17
+
+### Added
+
+- *(sd-jwt)* add JSON serialization with multiple signatures ([#213](https://github.com/impierce/identity-kit/pull/213))
+- *(resolver)* validate ML-DSA certificates in `X509Resolver` ([#209](https://github.com/impierce/identity-kit/pull/209))
+- *(vc)* add accepted algorithms to validators ([#211](https://github.com/impierce/identity-kit/pull/211))
+
+### Dependencies
+
+- *(deps)* bump the cargo group across 1 directory with 4 updates ([#217](https://github.com/impierce/identity-kit/pull/217))
+
 ## [0.7.0](https://github.com/impierce/identity-kit/compare/v0.6.0...v0.7.0) - 2026-12-04
 
 ### Added
