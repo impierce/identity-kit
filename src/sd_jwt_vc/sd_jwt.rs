@@ -703,7 +703,9 @@ impl KeyBinding {
         }
     }
 
-    /// This binding with the claim `name` set to `value`.
+    /// This binding with the claim `name` set to `value`. A claim named `aud`, `iat`, `nonce`
+    /// or `sd_hash` is kept but not written: the binding's own values are, as
+    /// [`claims`](Self::claims) says.
     #[must_use]
     pub fn with_claim(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
         self.additional.insert(name.into(), value.into());

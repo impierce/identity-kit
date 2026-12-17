@@ -1845,7 +1845,7 @@ async fn the_accepted_algorithms_do_not_say_that_a_signature_is_there_and_the_re
         }
     }
 
-    // A required signature that is there must hold.
+    // A counting signature in a required algorithm must validate.
     let results = signatures(
         validator
             .validate_json(&tampered(&sd_jwt, 1), &required)
