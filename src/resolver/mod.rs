@@ -175,7 +175,7 @@ pub use jwt::{
 pub(crate) use key::resolve_header_key;
 pub use key::{
     CompositeKeyResolver, DocumentKeyResolver, IssuerPath, JwkResolver, KeyReference,
-    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
+    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey,
 };
 pub(crate) use key::{JwsKeyError, resolve_jws_key};
 pub use producer::{DidProducer, Hosting, MethodCapabilities, ProduceError};

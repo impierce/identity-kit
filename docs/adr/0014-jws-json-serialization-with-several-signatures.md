@@ -125,11 +125,15 @@ validator.
      certified under one trusted root, or under another CA of the same name, add a signature,
      under the name of an issuer certified elsewhere, to that issuer's credential. The CAs are
      compared by name, not by key, so a CA that rolls its key over (RFC 5280 §4.1.2.6 keeps its
-     name) stays one CA. The path comes from the resolver, through the provided method
-     `KeyResolver::issuer_path_at`, which `X509Resolver` answers with an `IssuerPath` and the
-     wrappers of the crate forward, as for `resolve_key_at` (ADR 0008). A resolver that does
-     not answer it names no issuer path, and its signatures without `iss` are never taken to
-     be by one party;
+     name) stays one CA. The path comes from the resolver with the key, through the provided
+     method `KeyResolver::resolve_key_and_path_at`, which `X509Resolver` answers with an
+     `IssuerPath` and the wrappers of the crate forward, as for `resolve_key_at` (ADR 0008).
+     Key and path come from one resolution, so the path compared is that of the key verified,
+     whatever a later call would answer: asking for the path apart from the key would let a
+     resolver whose answer changes between the calls, after a trust list has been refreshed
+     say, or a composite resolver choosing another member, lend a key another path. A resolver
+     that does not answer it names no issuer path, and its signatures without `iss` are never
+     taken to be by one party;
    - what needs no key is checked for every signature that counts before the first key is
      looked up. The keys are then resolved in the order of the serialization, up to the first
      signature that fails; the ones after it are reported as not examined. A refused SD-JWT so

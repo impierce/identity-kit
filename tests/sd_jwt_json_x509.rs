@@ -7,10 +7,12 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use identity_kit::jose::{AcceptedAlgorithms, CertifiedSigner, DefaultVerifier, Jwk, JwsAlgorithm};
 use identity_kit::resolver::{
     CompositeKeyResolver, JwkResolver, KeyReference, KeyResolutionError, KeyResolver, KeyRole,
-    X509Certificate, X509Resolver,
+    ResolvedKey, X509Certificate, X509Resolver,
 };
 use identity_kit::sd_jwt_vc::validation::SdJwtValidationOptions;
 use identity_kit::sd_jwt_vc::{
@@ -538,7 +540,7 @@ async fn a_ca_that_rolls_its_key_over_names_one_subject() {
 }
 
 /// A resolver that resolves keys with `X509Resolver` and does not forward
-/// `issuer_path_at`.
+/// `resolve_key_and_path_at`, so its keys come without an issuer path.
 struct KeysOnly(X509Resolver);
 
 #[async_trait::async_trait]
@@ -562,7 +564,7 @@ impl KeyResolver for KeysOnly {
 }
 
 /// One subject needs one issuer path, which a composite resolver names and a resolver that
-/// does not answer `issuer_path_at` does not.
+/// does not forward `resolve_key_and_path_at` does not.
 #[tokio::test]
 async fn one_subject_needs_a_resolver_that_names_the_issuer_path() {
     let sd_jwt = builder()
@@ -592,6 +594,48 @@ async fn one_subject_needs_a_resolver_that_names_the_issuer_path() {
         .validate_json(&sd_jwt, &accepting([ES256]))
         .await
         .unwrap();
+}
+
+/// Forwards `resolve_key_and_path_at` to `X509Resolver` and counts the calls; refuses to
+/// resolve a key without its path.
+struct ResolvedOnce(X509Resolver, AtomicUsize);
+
+#[async_trait::async_trait]
+impl KeyResolver for ResolvedOnce {
+    async fn resolve_key(&self, key: &KeyReference, _: KeyRole) -> Result<Jwk, KeyResolutionError> {
+        Err(KeyResolutionError::msg(format!(
+            "{key:?} resolved without its path"
+        )))
+    }
+
+    async fn resolve_key_and_path_at(
+        &self,
+        key: &KeyReference,
+        role: KeyRole,
+        now: i64,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.resolve_key_and_path_at(key, role, now).await
+    }
+}
+
+/// The validator compares the issuer paths the keys it verified were resolved with: one
+/// resolution for each signature, and none other a resolver could answer differently.
+#[tokio::test]
+async fn the_issuer_path_is_that_of_the_resolution_that_gave_the_key() {
+    let sd_jwt = builder()
+        .sign_json(&[
+            &es256_signer(2, "Example Issuer"),
+            &eddsa_signer(3, "Example Issuer"),
+        ])
+        .await
+        .unwrap();
+    let validator = SdJwtCredentialValidator::new(
+        ResolvedOnce(X509Resolver::new([root()]).unwrap(), AtomicUsize::new(0)),
+        DefaultVerifier,
+    );
+    validator.validate_json(&sd_jwt, &options()).await.unwrap();
+    assert_eq!(validator.resolver().1.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

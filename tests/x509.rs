@@ -1082,11 +1082,12 @@ async fn resolves_only_certificate_chains() {
     );
 }
 
-/// The path a chain validates along: the subject name of its intermediate CA and the trust
-/// anchor it ends at, of those a resolver trusts; none for a chain that does not validate, for
-/// another reference, and from a resolver that does not validate chains.
+/// The key of a chain comes with the path the chain validates along: the subject name of its
+/// intermediate CA and the trust anchor it ends at, of those a resolver trusts. A chain that
+/// does not validate yields neither, and a key by value, or from a resolver that does not
+/// validate chains, comes without a path.
 #[tokio::test]
-async fn names_the_issuer_path_a_chain_validates_along() {
+async fn a_key_comes_with_the_issuer_path_its_chain_validates_along() {
     let certified = certified();
     let resolver = X509Resolver::new([other_anchor(), certified.anchor.clone()]).unwrap();
     let chain = KeyReference::X509Chain(certified.chain.clone());
@@ -1103,40 +1104,48 @@ async fn names_the_issuer_path_a_chain_validates_along() {
     let resolvers: [&dyn KeyResolver; 4] = [&resolver, &shared, &&resolver, &composite];
     for resolver in resolvers {
         for role in [KeyRole::Issuer, KeyRole::Subject] {
-            let path = resolver
-                .issuer_path_at(&chain, role, DEFAULT_TIME)
+            let answer = resolver
+                .resolve_key_and_path_at(&chain, role, DEFAULT_TIME)
                 .await
                 .unwrap();
+            assert_eq!(answer.key(), &certified.key);
+            let path = answer.issuer_path().unwrap();
             assert_eq!(path.anchor(), certified.anchor);
             assert_eq!(path.intermediates(), std::slice::from_ref(&intermediate));
         }
-        assert_eq!(
-            resolver
-                .issuer_path_at(&chain, KeyRole::Issuer, after)
-                .await,
-            None
-        );
+        let error = resolver
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, after)
+            .await
+            .unwrap_err();
+        assert!(!error.is_unsupported(), "{error:?}");
     }
     // The other anchor alone does not certify the chain.
     let other = X509Resolver::new([other_anchor()]).unwrap();
-    assert_eq!(
-        other
-            .issuer_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
-            .await,
-        None
-    );
+    let error = other
+        .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap_err();
+    assert!(!error.is_unsupported(), "{error:?}");
     let by_value = KeyReference::Jwk(Box::new(certified.key.clone()));
-    assert_eq!(
+    assert!(
         resolver
-            .issuer_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
-            .await,
-        None
+            .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
     );
-    assert_eq!(
+    let answer = composite
+        .resolve_key_and_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+        .await
+        .unwrap();
+    assert_eq!(answer.key(), &certified.key);
+    assert_eq!(answer.issuer_path(), None);
+    assert!(
         JwkResolver
-            .issuer_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
-            .await,
-        None
+            .resolve_key_and_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .await
+            .unwrap_err()
+            .is_unsupported()
     );
 }
 

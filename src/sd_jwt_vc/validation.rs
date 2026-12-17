@@ -83,7 +83,9 @@ use crate::jose::{
     AcceptedAlgorithms, DefaultVerifier, JsonSignature, Jwk, JwsAlgorithm, JwsError, JwsHeader,
     JwsVerifier,
 };
-use crate::resolver::{KeyReference, KeyReferenceError, KeyResolver, KeyRole, resolve_header_key};
+use crate::resolver::{
+    IssuerPath, KeyReference, KeyReferenceError, KeyResolver, KeyRole, resolve_header_key,
+};
 use crate::vc::validation::{
     CredentialStatus, StatusCheck, StatusPolicy, TimeOptions, ValidationError, check_algorithm,
     check_statuses,
@@ -436,11 +438,11 @@ pub enum SdJwtValidationError {
     /// one subject is one name
     /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject))
     /// from one CA, and a CA is the names of the CAs along its verified path and the trust
-    /// anchor that path ends at ([`KeyResolver::issuer_path_at`]). The same name from another
-    /// CA, from a CA of the same name certified by another CA, or under another trust anchor,
-    /// is another subject, and so is any certificate for a resolver that does not name the
-    /// issuer path of a chain. A CA that rolls its key over keeps its name, so certificates
-    /// it issued under its old and new keys are of one subject.
+    /// anchor that path ends at ([`KeyResolver::resolve_key_and_path_at`]). The same name
+    /// from another CA, from a CA of the same name certified by another CA, or under another
+    /// trust anchor, is another subject, and so is any certificate for a resolver that does
+    /// not name the issuer path of a chain. A CA that rolls its key over keeps its name, so
+    /// certificates it issued under its old and new keys are of one subject.
     #[error(
         "signatures {first} and {second} are by certificates of different subjects, and the \
          SD-JWT names no issuer"
@@ -668,7 +670,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         // One validation time for the key and the claims.
         let time = options.time.pinned();
         let header = naming_header(&credential, None, options)?;
-        let (issuer_key, _) = self.verify_member(&credential, &header, time).await?;
+        let (issuer_key, ..) = self.verify_member(&credential, &header, time).await?;
         let signatures = vec![SignatureResult::compact(credential.header(), &issuer_key)];
         let (key_binding, holder_key) = self
             .check_vc(&credential, credential.sd_jwt(), options, time)
@@ -921,7 +923,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         // One validation time for the key and the claims.
         let time = options.time.pinned();
         let header = naming_header(&credential, None, options)?;
-        let (issuer_key, _) = self.verify_member(&credential, &header, time).await?;
+        let (issuer_key, ..) = self.verify_member(&credential, &header, time).await?;
         let signatures = vec![SignatureResult::compact(credential.header(), &issuer_key)];
         let (key_binding, holder_key) = self
             .check_v2(&credential, credential.sd_jwt(), options, time)
@@ -950,7 +952,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         let mut stopped = read.iter().any(|read| matches!(read, Read::Failed(_)));
 
         let mut results = Vec::with_capacity(signatures.len());
-        let mut verified: Vec<(usize, C, KeyReference, Jwk)> = Vec::new();
+        let mut verified: Vec<Verified<C>> = Vec::new();
         for (index, (signature, read)) in signatures.iter().zip(read).enumerate() {
             let outcome = match read {
                 Read::Ignored => SignatureOutcome::Ignored,
@@ -959,27 +961,36 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
                 Read::Member(member) => {
                     let (credential, header) = *member;
                     match self.verify_member(&credential, &header, time).await {
-                        Ok((issuer_key, key)) => {
-                            if let Some((first, ..)) =
-                                verified.iter().find(|(.., other)| same_key(other, &key))
+                        Ok((issuer_key, key, path)) => {
+                            if let Some(other) =
+                                verified.iter().find(|other| same_key(&other.key, &key))
                             {
                                 return Err(SdJwtValidationError::RepeatedKey {
-                                    first: *first,
+                                    first: other.index,
                                     second: index,
                                 });
                             }
                             // Every key belongs to the issuer `iss` names. Without `iss`,
                             // the issuer is the subject of a certificate: one subject.
                             if credential.issuer().is_none()
-                                && let Some((first, _, other, _)) = verified.first()
-                                && !self.same_subject(other, &issuer_key, time).await
+                                && let Some(first) = verified.first()
+                                && !same_subject(
+                                    (&first.reference, first.path.as_ref()),
+                                    (&issuer_key, path.as_ref()),
+                                )
                             {
                                 return Err(SdJwtValidationError::CertificateSubjectMismatch {
-                                    first: *first,
+                                    first: first.index,
                                     second: index,
                                 });
                             }
-                            verified.push((index, credential, issuer_key.clone(), key));
+                            verified.push(Verified {
+                                index,
+                                credential,
+                                reference: issuer_key.clone(),
+                                key,
+                                path,
+                            });
                             SignatureOutcome::Verified(issuer_key)
                         }
                         Err(error) => {
@@ -1000,9 +1011,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
             });
         }
         match verified.into_iter().next() {
-            Some((_, credential, issuer_key, _)) if !stopped => {
-                Ok((credential, issuer_key, results))
-            }
+            Some(first) if !stopped => Ok((first.credential, first.reference, results)),
             _ => {
                 let source = results.iter().find_map(|result| match &result.outcome {
                     SignatureOutcome::Failed(error) => Some(Arc::clone(error)),
@@ -1016,20 +1025,20 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// Step 2 for one signature, `credential` being the compact SD-JWT it secures and `header`
     /// its [`naming_header`]: resolves the key the header names for [`KeyRole::Issuer`] at
     /// `time`, verifies the signature and checks that the key belongs to the issuer; the
-    /// reference of the key, and the key.
+    /// reference of the key, the key, and the issuer path it was resolved along, if any.
     async fn verify_member<C: Member + Sync>(
         &self,
         credential: &C,
         header: &JwsHeader,
         time: TimeOptions,
-    ) -> Result<(KeyReference, Jwk), SdJwtValidationError> {
+    ) -> Result<(KeyReference, Jwk, Option<IssuerPath>), SdJwtValidationError> {
         let issuer = credential.issuer();
         let jws = credential
             .sd_jwt()
             .jwt()
             .decode()
             .map_err(ValidationError::from)?;
-        let (reference, key) = resolve_header_key(
+        let (reference, resolved) = resolve_header_key(
             &self.resolver,
             header,
             issuer,
@@ -1038,24 +1047,11 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
         )
         .await
         .map_err(ValidationError::from)?;
+        let (key, path) = resolved.into_parts();
         jws.verify(&self.verifier, &key)
             .map_err(ValidationError::from)?;
         check_issuer(issuer, &reference, &key)?;
-        Ok((reference, key))
-    }
-
-    /// Whether `a` and `b`, the references of two verified issuer keys of an SD-JWT that names
-    /// no issuer, are certificates of one subject: one name from one CA
-    /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)),
-    /// whose verified paths name the same CAs and end at one trust anchor
-    /// ([`KeyResolver::issuer_path_at`]), at `time`.
-    async fn same_subject(&self, a: &KeyReference, b: &KeyReference, time: TimeOptions) -> bool {
-        if !same_leaf_subject(a, b) {
-            return false;
-        }
-        let now = time.now().unix_seconds();
-        let path = self.resolver.issuer_path_at(a, KeyRole::Issuer, now).await;
-        path.is_some() && path == self.resolver.issuer_path_at(b, KeyRole::Issuer, now).await
+        Ok((reference, key, path))
     }
 
     /// The holder's key `reference`, read from `cnf`, names: `cnf.jwk` as it is, since the
@@ -1562,6 +1558,30 @@ fn same_key(a: &Jwk, b: &Jwk) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a.public() == b.public(),
     }
+}
+
+/// A signature of an SD-JWT in the JSON serialization that has verified: its index, the
+/// compact SD-JWT it secures, and the reference, key and issuer path its key was resolved
+/// with.
+struct Verified<C> {
+    index: usize,
+    credential: C,
+    reference: KeyReference,
+    key: Jwk,
+    path: Option<IssuerPath>,
+}
+
+/// Whether `a` and `b`, the references of two verified issuer keys of an SD-JWT that names no
+/// issuer with the issuer paths they were resolved along, are certificates of one subject:
+/// one name from one CA
+/// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)),
+/// whose verified paths name the same CAs and end at one trust anchor
+/// ([`KeyResolver::resolve_key_and_path_at`]). A key without a path is no one's but its own.
+fn same_subject(
+    a: (&KeyReference, Option<&IssuerPath>),
+    b: (&KeyReference, Option<&IssuerPath>),
+) -> bool {
+    a.1.is_some() && a.1 == b.1 && same_leaf_subject(a.0, b.0)
 }
 
 /// Whether the certificates `a` and `b` start with, two `x5c` chains, have one subject name

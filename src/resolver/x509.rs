@@ -23,7 +23,7 @@ use x509_cert::ext::pkix::{
 };
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 
-use super::{IssuerPath, KeyReference, KeyResolutionError, KeyResolver, KeyRole};
+use super::{IssuerPath, KeyReference, KeyResolutionError, KeyResolver, KeyRole, ResolvedKey};
 #[cfg(feature = "ml-dsa")]
 use crate::jose::KeyType;
 #[cfg(feature = "ml-dsa")]
@@ -374,16 +374,22 @@ impl KeyResolver for X509Resolver {
         }
     }
 
-    /// The subject names of the intermediate CAs of the path the chain validates along, and,
-    /// as its trust anchor, the first of the configured certificates of the anchor the path
-    /// ends at that is valid at `now`: one anchor has one answer, however many certificates
-    /// of its name, key and name constraints are configured.
-    async fn issuer_path_at(&self, key: &KeyReference, _: KeyRole, now: i64) -> Option<IssuerPath> {
+    /// The key, with the subject names of the intermediate CAs of the path the chain
+    /// validates along and, as its trust anchor, the first of the configured certificates of
+    /// the anchor the path ends at that is valid at `now`: one anchor has one answer, however
+    /// many certificates of its name, key and name constraints are configured.
+    async fn resolve_key_and_path_at(
+        &self,
+        key: &KeyReference,
+        _: KeyRole,
+        now: i64,
+    ) -> Result<ResolvedKey, KeyResolutionError> {
         match key {
-            KeyReference::X509Chain(chain) => {
-                self.validate_path(chain, now).ok().map(|(_, path)| path)
-            }
-            _ => None,
+            KeyReference::X509Chain(chain) => self
+                .validate_path(chain, now)
+                .map(|(key, path)| ResolvedKey::new(key).with_issuer_path(path))
+                .map_err(KeyResolutionError::new),
+            other => Err(KeyResolutionError::unsupported(other)),
         }
     }
 }
@@ -715,7 +721,7 @@ impl X509Certificate {
     /// only there: another CA can give it to another party, so the same subject from two
     /// issuers is two subjects. Neither can the issuer's name tell two CAs apart that have one
     /// name from two parent CAs or under two trust anchors: whoever compares subjects compares
-    /// the paths the chains validate along as well ([`KeyResolver::issuer_path_at`]).
+    /// the paths the chains validate along as well ([`KeyResolver::resolve_key_and_path_at`]).
     ///
     /// Nothing is verified: two certificates anyone made can say they have one subject.
     pub fn same_subject(&self, other: &Self) -> bool {
