@@ -44,7 +44,8 @@ did-web = []
 # `did:web`'s `HttpClient`.
 jwks = ["did-web"]
 # `resolver::X509Resolver`: the key of an `x5c` certificate chain validated against trust
-# anchors, via `rustls-webpki` with `ring`, and `X509Certificate`, via `x509-cert`.
+# anchors, via `rustls-webpki` with `ring`, and `X509Certificate`, via `x509-cert`. With
+# `ml-dsa`, ML-DSA certificates too (RFC 9881), verified with the `ml-dsa` crate.
 x509 = ["dep:rustls-pki-types", "dep:rustls-webpki", "dep:x509-cert"]
 # JWE in the compact serialization with ECDH-ES on P-256 and AES-GCM (`jose::CompactJwe`), as
 # the OpenID4VC High Assurance Interoperability Profile requires for encrypted responses: `aes-gcm`

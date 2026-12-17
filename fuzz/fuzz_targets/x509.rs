@@ -1,6 +1,7 @@
 //! X.509 (feature `x509`): reading an arbitrary certificate never panics and is stable, and a
 //! chain of an arbitrary leaf under a fixed intermediate and root never panics, validating
-//! only to the key of that leaf.
+//! only to the key of that leaf. The trust anchors are an ECDSA root and three ML-DSA roots
+//! (feature `ml-dsa`, RFC 9881), so a leaf is verified with either kind of algorithm.
 #![no_main]
 
 use identity_kit::resolver::{KeyReference, X509Certificate, X509Resolver};
@@ -10,6 +11,15 @@ use libfuzzer_sys::fuzz_target;
 /// is the seed `leaf.der`.
 const INTERMEDIATE: &[u8] = include_bytes!("../seeds/x509/intermediate.der");
 const ROOT: &[u8] = include_bytes!("../seeds/x509/root.der");
+
+/// The roots of the x509-limbo testcases `rfc9881::ml-dsa-44`, `rfc9881::ml-dsa-65` and
+/// `rfc9881::ml-dsa-87`, whose leaves are the seeds `ml-dsa-*-leaf.der`: an ML-DSA key of
+/// each parameter set, under which the signature of a leaf is an ML-DSA one.
+const ML_DSA_ROOTS: [&[u8]; 3] = [
+    include_bytes!("../seeds/x509/ml-dsa-44-root.der"),
+    include_bytes!("../seeds/x509/ml-dsa-65-root.der"),
+    include_bytes!("../seeds/x509/ml-dsa-87-root.der"),
+];
 
 /// 2023-11-14, inside the validity of the seeds.
 const NOW: i64 = 1_700_000_000;
@@ -59,7 +69,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // As the leaf of a chain: a key only when the chain validates, and then the leaf's own.
-    let resolver = X509Resolver::new([ROOT.to_vec()]).expect("the root is a CA certificate");
+    let anchors = [ROOT].into_iter().chain(ML_DSA_ROOTS).map(<[u8]>::to_vec);
+    let resolver = X509Resolver::new(anchors).expect("the roots are CA certificates");
     let chain = vec![data.to_vec(), INTERMEDIATE.to_vec()];
     if let Ok(key) = resolver.validate(&chain, NOW) {
         let leaf = certificate

@@ -5,6 +5,8 @@
 #![cfg(feature = "x509")]
 
 mod common;
+#[path = "x509/rfc9881.rs"]
+mod rfc9881;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

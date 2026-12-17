@@ -81,7 +81,14 @@ impl ReqwestClient {
     pub fn new() -> Result<Self, HttpError> {
         // Make `ring` the process default when nothing chose a provider yet; a provider another
         // part of the application installed is kept.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[expect(
+            deprecated,
+            reason = "ring has no post-quantum key exchange, which protects confidentiality; the \
+                      documents fetched are public, and their integrity rests on the classical \
+                      signatures `rustls-webpki` already verifies with ring"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())

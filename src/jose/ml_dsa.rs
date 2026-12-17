@@ -1,7 +1,8 @@
 //! ML-DSA (FIPS 204) as RFC 9964 brings it to JOSE: the parameter sets, verification, the
 //! external μ of remote signers, the public key of a `SubjectPublicKeyInfo` (RFC 9881) and the
-//! signing key of the software key stores. The only module that names the `ml-dsa` and `spki`
-//! crates.
+//! signing key of the software key stores. `resolver::x509` verifies the signature of a
+//! certificate (RFC 9881 §3) with the same code. The only module that names the `ml-dsa` and
+//! `spki` crates.
 
 #[cfg(feature = "ml-dsa")]
 use super::VerificationError;
@@ -170,20 +171,32 @@ pub(crate) fn verify(message: &[u8], signature: &[u8], key: &Jwk) -> Result<(), 
             actual: signature.len(),
         });
     }
-    let verified = match set {
-        ParameterSet::MlDsa44 => verify_as::<ml_dsa::MlDsa44>(&public, message, signature),
-        ParameterSet::MlDsa65 => verify_as::<ml_dsa::MlDsa65>(&public, message, signature),
-        ParameterSet::MlDsa87 => verify_as::<ml_dsa::MlDsa87>(&public, message, signature),
-    };
-    if verified {
+    if verify_encoded(set, &public, message, signature) {
         Ok(())
     } else {
         Err(VerificationError::InvalidSignature)
     }
 }
 
-/// Whether `signature` verifies; `false` too for a signature that does not decode (`sigDecode`).
-/// The lengths are the parameter set's.
+/// Whether `signature` over `message` verifies with `public`, an encoded public key of `set`
+/// (`pkEncode`): pure ML-DSA with the empty context string, which is also how RFC 9881 §3 signs a
+/// certificate. `false` too for a key or a signature that is not of the parameter set's length.
+#[cfg(feature = "ml-dsa")]
+pub(crate) fn verify_encoded(
+    set: ParameterSet,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    match set {
+        ParameterSet::MlDsa44 => verify_as::<ml_dsa::MlDsa44>(public, message, signature),
+        ParameterSet::MlDsa65 => verify_as::<ml_dsa::MlDsa65>(public, message, signature),
+        ParameterSet::MlDsa87 => verify_as::<ml_dsa::MlDsa87>(public, message, signature),
+    }
+}
+
+/// Whether `signature` verifies; `false` too for a key or a signature of another length than the
+/// parameter set's, and for a signature that does not decode (`sigDecode`).
 #[cfg(feature = "ml-dsa")]
 fn verify_as<P: ml_dsa::MlDsaParams>(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
     let (Ok(public), Ok(signature)) = (
