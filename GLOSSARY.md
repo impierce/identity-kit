@@ -77,6 +77,10 @@ The extension point that turns a key reference into a verified public key, under
 Which key resolution mechanisms and trust anchors a verifier allows for each Issuer (`IssuerKeyPolicy`, `IssuerPolicy`), so that a token cannot choose how its Issuer is verified by carrying `x5c` or not (SD-JWT VC, Security Considerations).
 _Avoid_: Trust policy (which subject may issue which credential, a decision the crate leaves to the application)
 
+**End-entity certificate**:
+A certificate whose subject is not a certification authority, as its `basicConstraints` say by not asserting `cA` (RFC 5280 §3.2, §4.2.1.9): the certificate of the Issuer or Verifier that signs tokens with its key.
+_Avoid_: Leaf when the kind of certificate is meant (the leaf is the first certificate of an `x5c` chain, a position that a CA certificate can hold too)
+
 **Trust anchor**:
 A CA certificate the verifier trusts, under which an `x5c` certificate chain validates when a certification path leads from its first certificate to it (RFC 5280 §6).
 _Avoid_: Root (an anchor may be an intermediate CA), pin (see below)
