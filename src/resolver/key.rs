@@ -479,29 +479,65 @@ pub trait KeyResolver: Send + Sync {
         self.resolve_key(key, role).await
     }
 
-    /// The trust anchor `key`, a certificate chain, validates against for `role` at `now`:
-    /// the DER-encoded certificate this resolver trusts that the path from the first
-    /// certificate ends at. `None` for any other reference, for a chain this resolver does not
-    /// validate or that does not validate, and from a resolver that validates no chains, which
-    /// the default is.
+    /// The path `key`, a certificate chain, validates along for `role` at `now`, above its
+    /// first certificate: the CAs that certify it, by name, and the trust anchor the path ends
+    /// at. `None` for any other reference, for a chain this resolver does not validate or that
+    /// does not validate, and from a resolver that validates no chains, which the default is.
     ///
-    /// A subject name identifies a party only among the certificates of one CA (RFC 5280
-    /// §4.1.2.6), and two CAs under two trust anchors can give one name to two parties. A
-    /// validator that compares the subjects of two chains, such as the SD-JWT VC validator for
-    /// the signatures of an SD-JWT that names no issuer, compares their trust anchors too;
-    /// without an answer here it takes the two to be different parties.
+    /// A name is unique only among the certificates of one CA (RFC 5280 §4.1.2.6): two CAs
+    /// can give one name to two parties, and two parent CAs one name to two CAs. A validator
+    /// that compares the subjects of two chains, such as the SD-JWT VC validator for the
+    /// signatures of an SD-JWT that names no issuer, compares their issuer paths too; without
+    /// an answer here it takes the two to be different parties.
     ///
     /// `X509Resolver` (feature `x509`) answers for the chains it resolves. A resolver that
     /// wraps another one forwards this method, as it does
     /// [`resolve_key_at`](Self::resolve_key_at).
-    async fn trust_anchor_at(
+    async fn issuer_path_at(
         &self,
         key: &KeyReference,
         role: KeyRole,
         now: i64,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<IssuerPath> {
         let _ = (key, role, now);
         None
+    }
+}
+
+/// The path a certificate chain validated along, above its first certificate
+/// ([`KeyResolver::issuer_path_at`]): the names of the CAs that certify that certificate, up
+/// to the trust anchor, and the trust anchor.
+///
+/// Two certificates of one subject name have one subject when their issuer paths are equal:
+/// every CA on the way is named as on the other path, under one trust anchor. The names, not
+/// the keys, identify the CAs, so a CA that renews its key under its name (CA key rollover)
+/// is the same CA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuerPath {
+    intermediates: Vec<Vec<u8>>,
+    anchor: Vec<u8>,
+}
+
+impl IssuerPath {
+    /// The path through the intermediate CAs `intermediates`, the DER-encoded subject names of
+    /// their certificates from the one that issued the first certificate upwards, to `anchor`,
+    /// the DER-encoded certificate of the trust anchor.
+    pub fn new(intermediates: Vec<Vec<u8>>, anchor: Vec<u8>) -> Self {
+        Self {
+            intermediates,
+            anchor,
+        }
+    }
+
+    /// The DER-encoded subject names of the intermediate CAs, from the one that issued the
+    /// first certificate upwards; empty when the trust anchor issued it.
+    pub fn intermediates(&self) -> &[Vec<u8>] {
+        &self.intermediates
+    }
+
+    /// The trust anchor the path ends at, DER-encoded.
+    pub fn anchor(&self) -> &[u8] {
+        &self.anchor
     }
 }
 
@@ -592,13 +628,13 @@ macro_rules! forward_key_resolver {
                 (**self).resolve_key_at(key, role, now).await
             }
 
-            async fn trust_anchor_at(
+            async fn issuer_path_at(
                 &self,
                 key: &KeyReference,
                 role: KeyRole,
                 now: i64,
-            ) -> Option<Vec<u8>> {
-                (**self).trust_anchor_at(key, role, now).await
+            ) -> Option<IssuerPath> {
+                (**self).issuer_path_at(key, role, now).await
             }
         }
     )*};
@@ -863,19 +899,19 @@ impl KeyResolver for CompositeKeyResolver {
     /// The answer of the resolver that resolves `key`, as
     /// [`resolve_key_at`](KeyResolver::resolve_key_at) picks it: the first that does not
     /// find `key` unsupported. A later resolver does not answer for a key an earlier one
-    /// resolved, nor for one it failed on: the anchor must be that of the key's own path.
+    /// resolved, nor for one it failed on: the path must be that of the key itself.
     ///
     /// The key is resolved again to tell which resolver that is.
-    async fn trust_anchor_at(
+    async fn issuer_path_at(
         &self,
         key: &KeyReference,
         role: KeyRole,
         now: i64,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<IssuerPath> {
         for resolver in &self.resolvers {
             match resolver.resolve_key_at(key, role, now).await {
                 Err(KeyResolutionError::Unsupported(_)) => {}
-                Ok(_) => return resolver.trust_anchor_at(key, role, now).await,
+                Ok(_) => return resolver.issuer_path_at(key, role, now).await,
                 Err(_) => return None,
             }
         }

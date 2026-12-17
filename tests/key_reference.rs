@@ -25,8 +25,8 @@ use identity_kit::jose::{
 };
 use identity_kit::methods::{DidJwk, DidKey};
 use identity_kit::resolver::{
-    CompositeKeyResolver, DereferenceError, DocumentKeyResolver, JwkResolver, KeyReference,
-    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
+    CompositeKeyResolver, DereferenceError, DocumentKeyResolver, IssuerPath, JwkResolver,
+    KeyReference, KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -702,8 +702,8 @@ async fn composite_tries_resolvers_in_order() {
     );
 }
 
-/// Resolves every reference to the Ed25519 key of RFC 8037, and answers the trust anchor
-/// `b"anchor"` for it.
+/// Resolves every reference to the Ed25519 key of RFC 8037, and answers the issuer path to
+/// the trust anchor `b"anchor"` for it.
 struct Anchored;
 
 #[async_trait::async_trait]
@@ -712,17 +712,21 @@ impl KeyResolver for Anchored {
         Ok(ed25519())
     }
 
-    async fn trust_anchor_at(&self, _: &KeyReference, _: KeyRole, _: i64) -> Option<Vec<u8>> {
-        Some(b"anchor".to_vec())
+    async fn issuer_path_at(&self, _: &KeyReference, _: KeyRole, _: i64) -> Option<IssuerPath> {
+        Some(anchored())
     }
 }
 
+fn anchored() -> IssuerPath {
+    IssuerPath::new(Vec::new(), b"anchor".to_vec())
+}
+
 #[tokio::test]
-async fn composite_answers_the_anchor_of_the_resolver_that_resolves_the_key() {
+async fn composite_answers_the_issuer_path_of_the_resolver_that_resolves_the_key() {
     let anchor = |composite: CompositeKeyResolver| async move {
         let reference = KeyReference::Jwk(Box::new(ed25519()));
         composite
-            .trust_anchor_at(&reference, KeyRole::Issuer, 0)
+            .issuer_path_at(&reference, KeyRole::Issuer, 0)
             .await
     };
     let unsupported = Fixed::new(|| {
@@ -735,8 +739,8 @@ async fn composite_answers_the_anchor_of_the_resolver_that_resolves_the_key() {
     let composite = CompositeKeyResolver::new()
         .with_shared(unsupported)
         .with(Anchored);
-    assert_eq!(anchor(composite).await, Some(b"anchor".to_vec()));
-    // The resolver that resolves the key answers for it, with no anchor here: a later one
+    assert_eq!(anchor(composite).await, Some(anchored()));
+    // The resolver that resolves the key answers for it, with no issuer path here: a later one
     // knows nothing of the key the validator verified.
     let composite = CompositeKeyResolver::new()
         .with_shared(Fixed::new(|| Ok(ed25519())))

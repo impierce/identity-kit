@@ -311,7 +311,7 @@ pub enum KeyRole { Issuer, Subject }                    // assertionMethod / aut
 pub trait KeyResolver: Send + Sync {
     async fn resolve_key(&self, key: &KeyReference, role: KeyRole) -> Result<Jwk, KeyResolutionError>;   // Unsupported(reference) when it cannot
     async fn resolve_key_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Result<Jwk, KeyResolutionError>;   // provided: `resolve_key`; what the validators call
-    async fn trust_anchor_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Option<Vec<u8>>;   // provided: `None`; the anchor an `x5c` chain validates against
+    async fn issuer_path_at(&self, key: &KeyReference, role: KeyRole, now: i64) -> Option<IssuerPath>;   // provided: `None`; the CA names and trust anchor an `x5c` chain validates along
 }
 pub struct CompositeKeyResolver(..);   // first resolver that does not answer Unsupported
 // in the crate: Resolver (DidUrl), DocumentKeyResolver (DidUrl, over documents supplied by the caller), JwkResolver (Jwk by value), JwksResolver<C: HttpClient> (Jwks, feature `jwks`), X509Resolver (X509Chain, feature `x509`)

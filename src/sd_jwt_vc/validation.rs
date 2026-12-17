@@ -435,10 +435,12 @@ pub enum SdJwtValidationError {
     /// A subject name is unique only among the certificates of one CA (RFC 5280 §4.1.2.6):
     /// one subject is one name
     /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject))
-    /// from one CA, under one trust anchor. The same name from another CA, or from a CA of the
-    /// same name under another trust anchor, is another subject, and so is any certificate
-    /// for a resolver that does not name the trust anchor of a chain
-    /// ([`KeyResolver::trust_anchor_at`]).
+    /// from one CA, and a CA is the names of the CAs along its verified path and the trust
+    /// anchor that path ends at ([`KeyResolver::issuer_path_at`]). The same name from another
+    /// CA, from a CA of the same name certified by another CA, or under another trust anchor,
+    /// is another subject, and so is any certificate for a resolver that does not name the
+    /// issuer path of a chain. A CA that rolls its key over keeps its name, so certificates
+    /// it issued under its old and new keys are of one subject.
     #[error(
         "signatures {first} and {second} are by certificates of different subjects, and the \
          SD-JWT names no issuer"
@@ -705,7 +707,7 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     ///   key ([`SdJwtValidationError::RepeatedKey`]), and all of them are by one party: the issuer
     ///   `iss` names, to whom every key must belong, or, for an SD-JWT without `iss`, the one
     ///   subject of the certificates they come with: one subject name from one issuing CA,
-    ///   whose chains end at one trust anchor
+    ///   whose verified paths name the same CAs and end at one trust anchor
     ///   ([`SdJwtValidationError::CertificateSubjectMismatch`]).
     ///
     /// The accepted algorithms alone do not say how many signatures hold. A verifier that
@@ -1045,14 +1047,15 @@ impl<R: KeyResolver, V: JwsVerifier> SdJwtCredentialValidator<R, V> {
     /// Whether `a` and `b`, the references of two verified issuer keys of an SD-JWT that names
     /// no issuer, are certificates of one subject: one name from one CA
     /// ([`X509Certificate::same_subject`](crate::resolver::X509Certificate::same_subject)),
-    /// whose chains end at one trust anchor ([`KeyResolver::trust_anchor_at`]), at `time`.
+    /// whose verified paths name the same CAs and end at one trust anchor
+    /// ([`KeyResolver::issuer_path_at`]), at `time`.
     async fn same_subject(&self, a: &KeyReference, b: &KeyReference, time: TimeOptions) -> bool {
         if !same_leaf_subject(a, b) {
             return false;
         }
         let now = time.now().unix_seconds();
-        let anchor = self.resolver.trust_anchor_at(a, KeyRole::Issuer, now).await;
-        anchor.is_some() && anchor == self.resolver.trust_anchor_at(b, KeyRole::Issuer, now).await
+        let path = self.resolver.issuer_path_at(a, KeyRole::Issuer, now).await;
+        path.is_some() && path == self.resolver.issuer_path_at(b, KeyRole::Issuer, now).await
     }
 
     /// The holder's key `reference`, read from `cnf`, names: `cnf.jwk` as it is, since the

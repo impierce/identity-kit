@@ -452,8 +452,93 @@ async fn a_subject_is_named_by_the_ca_that_certifies_it() {
     }
 }
 
+/// Two CAs of one name are two CAs when different CAs certify them: the same subject name
+/// from each is two subjects, though the leaves name the same issuer under one trust anchor.
+#[tokio::test]
+async fn a_subject_is_named_by_every_ca_on_its_path() {
+    let parents = [
+        Ca {
+            seed: 47,
+            name: "Example Parent CA",
+        },
+        Ca {
+            seed: 48,
+            name: "Another Parent CA",
+        },
+    ];
+    let issuing = [
+        Ca {
+            seed: 49,
+            name: ISSUING_CA.name,
+        },
+        Ca {
+            seed: 50,
+            name: ISSUING_CA.name,
+        },
+    ];
+    let chain = |index: usize| {
+        [
+            parents[index].certify(3, &issuing[index]),
+            ROOT.certify(2, &parents[index]),
+        ]
+    };
+    let sd_jwt = builder()
+        .sign_json(&[
+            &issuing[0].es256_signer(4, "Example Issuer", &chain(0)),
+            &issuing[1].eddsa_signer(4, "Example Issuer", &chain(1)),
+        ])
+        .await
+        .unwrap();
+    for options in [
+        options(),
+        options().with_required_algorithms([ES256, EdDSA]),
+    ] {
+        let error = validator()
+            .validate_json(&sd_jwt, &options)
+            .await
+            .unwrap_err();
+        assert!(is_mismatch(&error), "{error:?}");
+    }
+    // Each signature alone has one subject.
+    for algorithm in [ES256, EdDSA] {
+        validator()
+            .validate_json(&sd_jwt, &accepting([algorithm]))
+            .await
+            .unwrap();
+    }
+}
+
+/// A CA that rolls its key over keeps its name (RFC 5280 §4.1.2.6): the same subject name
+/// it certified under its old key and its new one is one subject.
+#[tokio::test]
+async fn a_ca_that_rolls_its_key_over_names_one_subject() {
+    let rolled_over = Ca {
+        seed: 51,
+        name: ISSUING_CA.name,
+    };
+    let sd_jwt = builder()
+        .sign_json(&[
+            &ISSUING_CA.es256_signer(3, "Example Issuer", &[ROOT.certify(2, &ISSUING_CA)]),
+            &rolled_over.eddsa_signer(4, "Example Issuer", &[ROOT.certify(5, &rolled_over)]),
+        ])
+        .await
+        .unwrap();
+    for options in [
+        options(),
+        options().with_required_algorithms([ES256, EdDSA]),
+    ] {
+        let validated = validator().validate_json(&sd_jwt, &options).await.unwrap();
+        assert!(
+            validated
+                .signatures
+                .iter()
+                .all(|result| verified(&result.outcome))
+        );
+    }
+}
+
 /// A resolver that resolves keys with `X509Resolver` and does not forward
-/// `trust_anchor_at`.
+/// `issuer_path_at`.
 struct KeysOnly(X509Resolver);
 
 #[async_trait::async_trait]
@@ -476,10 +561,10 @@ impl KeyResolver for KeysOnly {
     }
 }
 
-/// One subject needs one trust anchor, which a composite resolver names and a resolver that
-/// does not answer `trust_anchor_at` does not.
+/// One subject needs one issuer path, which a composite resolver names and a resolver that
+/// does not answer `issuer_path_at` does not.
 #[tokio::test]
-async fn one_subject_needs_a_resolver_that_names_the_trust_anchor() {
+async fn one_subject_needs_a_resolver_that_names_the_issuer_path() {
     let sd_jwt = builder()
         .sign_json(&[
             &es256_signer(2, "Example Issuer"),
@@ -502,7 +587,7 @@ async fn one_subject_needs_a_resolver_that_names_the_trust_anchor() {
         .await
         .unwrap_err();
     assert!(is_mismatch(&error), "{error:?}");
-    // One signature has one subject, whatever the resolver says of anchors.
+    // One signature has one subject, whatever the resolver says of issuer paths.
     keys_only
         .validate_json(&sd_jwt, &accepting([ES256]))
         .await

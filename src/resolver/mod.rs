@@ -174,8 +174,8 @@ pub use jwt::{
 #[cfg(feature = "sd-jwt")]
 pub(crate) use key::resolve_header_key;
 pub use key::{
-    CompositeKeyResolver, DocumentKeyResolver, JwkResolver, KeyReference, KeyReferenceError,
-    KeyResolutionError, KeyResolver, KeyRole,
+    CompositeKeyResolver, DocumentKeyResolver, IssuerPath, JwkResolver, KeyReference,
+    KeyReferenceError, KeyResolutionError, KeyResolver, KeyRole,
 };
 pub(crate) use key::{JwsKeyError, resolve_jws_key};
 pub use producer::{DidProducer, Hosting, MethodCapabilities, ProduceError};

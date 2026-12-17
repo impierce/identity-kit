@@ -23,7 +23,7 @@ use x509_cert::ext::pkix::{
 };
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 
-use super::{KeyReference, KeyResolutionError, KeyResolver, KeyRole};
+use super::{IssuerPath, KeyReference, KeyResolutionError, KeyResolver, KeyRole};
 #[cfg(feature = "ml-dsa")]
 use crate::jose::KeyType;
 #[cfg(feature = "ml-dsa")]
@@ -241,8 +241,9 @@ impl X509Resolver {
         self.validate_path(chain, now).map(|(key, _)| key)
     }
 
-    /// [`validate`](Self::validate), with the trust anchor the path ends at.
-    fn validate_path(&self, chain: &[Vec<u8>], now: i64) -> Result<(Jwk, &Anchor), X509Error> {
+    /// [`validate`](Self::validate), with the path the leaf validated along: the subject names
+    /// of its intermediate CAs, from the leaf's issuer upwards, and the trust anchor.
+    fn validate_path(&self, chain: &[Vec<u8>], now: i64) -> Result<(Jwk, IssuerPath), X509Error> {
         let (leaf_der, intermediates) = chain.split_first().ok_or(X509Error::EmptyChain)?;
         if chain.len() > Self::MAX_CHAIN_LENGTH {
             return Err(X509Error::ChainTooLong {
@@ -308,11 +309,31 @@ impl X509Resolver {
             .map_err(|e| X509Error::PathValidation(Box::new(e)))?;
         let anchor = anchor_validity(path.anchor(), anchors.iter().zip(&self.anchors), now)
             .map_err(|e| X509Error::PathValidation(Box::new(e)))?;
+        // `rustls-webpki` adds the intermediates as it builds the path from the leaf, so the
+        // leaf's issuer comes first. Each is a certificate of the chain, which `check_path`
+        // has found there; one that is not would leave a CA out of the path, so it fails.
+        let intermediates = path
+            .intermediate_certificates()
+            .map(|intermediate| {
+                certificates
+                    .iter()
+                    .find(|certificate| certificate.der == intermediate.der().as_ref())
+                    .map(|certificate| certificate.subject_der.clone())
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                X509Error::PathValidation(
+                    "an intermediate CA of the path is not in the chain".into(),
+                )
+            })?;
 
         if !leaf.may_sign_tokens() {
             return Err(X509Error::KeyUsage);
         }
-        Ok((leaf.public_key()?, anchor))
+        Ok((
+            leaf.public_key()?,
+            IssuerPath::new(intermediates, anchor.der.to_vec()),
+        ))
     }
 }
 
@@ -353,15 +374,15 @@ impl KeyResolver for X509Resolver {
         }
     }
 
-    /// The first of the configured certificates of the anchor the path ends at that is
-    /// valid at `now`: one anchor has one answer, however many certificates of its name, key
-    /// and name constraints are configured.
-    async fn trust_anchor_at(&self, key: &KeyReference, _: KeyRole, now: i64) -> Option<Vec<u8>> {
+    /// The subject names of the intermediate CAs of the path the chain validates along, and,
+    /// as its trust anchor, the first of the configured certificates of the anchor the path
+    /// ends at that is valid at `now`: one anchor has one answer, however many certificates
+    /// of its name, key and name constraints are configured.
+    async fn issuer_path_at(&self, key: &KeyReference, _: KeyRole, now: i64) -> Option<IssuerPath> {
         match key {
-            KeyReference::X509Chain(chain) => self
-                .validate_path(chain, now)
-                .ok()
-                .map(|(_, anchor)| anchor.der.to_vec()),
+            KeyReference::X509Chain(chain) => {
+                self.validate_path(chain, now).ok().map(|(_, path)| path)
+            }
             _ => None,
         }
     }
@@ -692,9 +713,9 @@ impl X509Certificate {
     ///
     /// A subject name is unique among the certificates of one CA (RFC 5280 §4.1.2.6), and
     /// only there: another CA can give it to another party, so the same subject from two
-    /// issuers is two subjects. Neither can a name tell two CAs apart that have one name under
-    /// two trust anchors: whoever trusts several anchors compares the anchors the chains end
-    /// at as well ([`KeyResolver::trust_anchor_at`]).
+    /// issuers is two subjects. Neither can the issuer's name tell two CAs apart that have one
+    /// name from two parent CAs or under two trust anchors: whoever compares subjects compares
+    /// the paths the chains validate along as well ([`KeyResolver::issuer_path_at`]).
     ///
     /// Nothing is verified: two certificates anyone made can say they have one subject.
     pub fn same_subject(&self, other: &Self) -> bool {

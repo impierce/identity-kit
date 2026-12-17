@@ -1082,14 +1082,19 @@ async fn resolves_only_certificate_chains() {
     );
 }
 
-/// The trust anchor a chain validates against, of those a resolver trusts; none for a chain
-/// that does not validate, for another reference, and from a resolver that does not validate
-/// chains.
+/// The path a chain validates along: the subject name of its intermediate CA and the trust
+/// anchor it ends at, of those a resolver trusts; none for a chain that does not validate, for
+/// another reference, and from a resolver that does not validate chains.
 #[tokio::test]
-async fn names_the_trust_anchor_a_chain_validates_against() {
+async fn names_the_issuer_path_a_chain_validates_along() {
     let certified = certified();
     let resolver = X509Resolver::new([other_anchor(), certified.anchor.clone()]).unwrap();
     let chain = KeyReference::X509Chain(certified.chain.clone());
+    // The subject name of the intermediate CA, `OU=…, CN=x509-limbo-intermediate-pathlen-0`, as
+    // its certificate encodes it: the 104 octets after the version, serial, signature algorithm,
+    // issuer and validity of its `TBSCertificate`.
+    let intermediate = certified.chain[1][109..213].to_vec();
+    assert_eq!(intermediate[..2], [0x30, 102]);
     let after = 31_536_000_002;
     let shared = Arc::new(resolver.clone());
     let composite = CompositeKeyResolver::new()
@@ -1098,14 +1103,16 @@ async fn names_the_trust_anchor_a_chain_validates_against() {
     let resolvers: [&dyn KeyResolver; 4] = [&resolver, &shared, &&resolver, &composite];
     for resolver in resolvers {
         for role in [KeyRole::Issuer, KeyRole::Subject] {
-            assert_eq!(
-                resolver.trust_anchor_at(&chain, role, DEFAULT_TIME).await,
-                Some(certified.anchor.clone())
-            );
+            let path = resolver
+                .issuer_path_at(&chain, role, DEFAULT_TIME)
+                .await
+                .unwrap();
+            assert_eq!(path.anchor(), certified.anchor);
+            assert_eq!(path.intermediates(), std::slice::from_ref(&intermediate));
         }
         assert_eq!(
             resolver
-                .trust_anchor_at(&chain, KeyRole::Issuer, after)
+                .issuer_path_at(&chain, KeyRole::Issuer, after)
                 .await,
             None
         );
@@ -1114,20 +1121,20 @@ async fn names_the_trust_anchor_a_chain_validates_against() {
     let other = X509Resolver::new([other_anchor()]).unwrap();
     assert_eq!(
         other
-            .trust_anchor_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .issuer_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
             .await,
         None
     );
     let by_value = KeyReference::Jwk(Box::new(certified.key.clone()));
     assert_eq!(
         resolver
-            .trust_anchor_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
+            .issuer_path_at(&by_value, KeyRole::Issuer, DEFAULT_TIME)
             .await,
         None
     );
     assert_eq!(
         JwkResolver
-            .trust_anchor_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
+            .issuer_path_at(&chain, KeyRole::Issuer, DEFAULT_TIME)
             .await,
         None
     );
