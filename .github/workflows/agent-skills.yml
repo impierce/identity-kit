@@ -42,7 +42,10 @@ jobs:
           npx --yes skills@1.7.2 update --project --yes
           # Fail rather than open a pull request that writes anywhere else, whatever a later CLI
           # release detects.
-          unexpected="$(git status --porcelain --untracked-files=all | cut -c4- | grep -vE '^(\.agents/skills/|\.claude/skills/|skills-lock\.json$)' || true)"
+          # Paths unquoted and NUL-delimited: `git status` quotes one with a space in it. Nothing
+          # is staged, so no change is a rename.
+          unexpected="$(git ls-files -z --modified --deleted --others --exclude-standard \
+            | { grep -zvE '^(\.agents/skills/|\.claude/skills/|skills-lock\.json$)' || true; } | tr '\0' '\n')"
           if [ -n "$unexpected" ]; then
             echo "::error::The skills CLI changed files outside .agents/skills/, .claude/skills/ and skills-lock.json:"
             echo "$unexpected"
