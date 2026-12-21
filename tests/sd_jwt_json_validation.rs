@@ -34,9 +34,10 @@ use identity_kit::sd_jwt_vc::validation::{
     KeyBindingOptions, KeyBindingPolicy, SdJwtValidationOptions,
 };
 use identity_kit::sd_jwt_vc::{
-    HashAlgorithm, KeyBinding, LEGACY_TYP, SdJwtBuilder, SdJwtCredentialV2Builder,
-    SdJwtCredentialV2Error, SdJwtCredentialValidator, SdJwtError, SdJwtJson, SdJwtValidationError,
-    SdJwtVc, SdJwtVcBuilder, SdJwtVcError, SignatureOutcome, SignatureResult, TYP,
+    HashAlgorithm, KeyBinding, LEGACY_TYP, SdJwtBuilder, SdJwtCredentialV2,
+    SdJwtCredentialV2Builder, SdJwtCredentialV2Error, SdJwtCredentialValidator, SdJwtError,
+    SdJwtJson, SdJwtValidationError, SdJwtVc, SdJwtVcBuilder, SdJwtVcError, SignatureOutcome,
+    SignatureResult, TYP,
 };
 use identity_kit::status_list::{Status, StatusListRef};
 use identity_kit::vc::validation::{
@@ -1076,6 +1077,37 @@ async fn what_is_wrong_with_the_credential_is_reported_as_itself() {
     assert_eq!(asked.take().len(), 0);
 }
 
+/// The same for a VCDM credential: what is wrong with the payload is wrong under every
+/// signature alike.
+#[tokio::test]
+async fn what_is_wrong_with_a_vcdm_credential_is_reported_as_itself() {
+    let keys = keys().await;
+    let (validator, asked) = validator(&keys);
+    // A payload that is no VCDM 2.0 credential, under two headers that type it as one.
+    let claims = json!({"iss": ISSUER, "iat": issued_at().unix_seconds()});
+    let headers = [
+        JwsHeader::for_signer(&keys.es256).with_typ(SdJwtCredentialV2::TYP),
+        JwsHeader::for_signer(&keys.ml_dsa).with_typ(SdJwtCredentialV2::TYP),
+    ];
+    let sd_jwt = SdJwtBuilder::new(claims.as_object().unwrap().clone())
+        .sign_json(&[(&headers[0], &keys.es256), (&headers[1], &keys.ml_dsa)])
+        .await
+        .unwrap();
+    let error = validator
+        .validate_json_v2(&sd_jwt, &options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            SdJwtValidationError::CredentialV2(error)
+                if !matches!(error, SdJwtCredentialV2Error::UnexpectedTyp(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(asked.take().len(), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Headers
 // ---------------------------------------------------------------------------------------------
@@ -2101,6 +2133,39 @@ async fn one_key_does_not_count_twice() {
 /// A `kid` names one key, whatever else a header carries next to it: a key reference tries
 /// the `kid` first. `sign_json` does not write two headers with one `kid`, and a validator
 /// refuses them before any key is looked for.
+/// An entry given twice is one key also when its header fails what a signature is held to,
+/// and is refused as such before any key is looked for.
+#[tokio::test]
+async fn an_entry_given_twice_is_one_key_also_when_its_header_fails() {
+    let keys = keys().await;
+    let (validator, asked) = validator(&keys);
+    let untyped = json!({"alg": "ES256", "typ": "JWT", "kid": keys.second_es256.kid().unwrap()});
+    let failing = cosigned(&issue(&keys).await, &untyped, &keys.second_es256).await;
+
+    // Once, the entry fails as a signature.
+    let error = validator
+        .validate_json(&failing, &options())
+        .await
+        .unwrap_err();
+    let results = signatures(error);
+    assert!(
+        matches!(
+            failure(&results, 2),
+            SdJwtValidationError::Credential(SdJwtVcError::UnexpectedTyp(_))
+        ),
+        "{results:?}"
+    );
+    asked.take();
+
+    let twice = with_copies(&failing, 2, 1);
+    let error = validator
+        .validate_json(&twice, &options())
+        .await
+        .unwrap_err();
+    assert!(is_repeated(&error, (2, 3)), "{error:?}");
+    assert_eq!(asked.take().len(), 0);
+}
+
 #[tokio::test]
 async fn headers_with_one_kid_name_one_key() {
     let keys = keys().await;

@@ -1702,4 +1702,28 @@ mod tests {
         shorter.pop();
         assert!(!same_key(&key, &rsa(&base64url::encode(&shorter), "AQAB")));
     }
+
+    #[test]
+    fn a_key_without_a_thumbprint_is_the_same_key_by_its_public_members() {
+        // No RFC 7638 thumbprint: a key type it has no members for, and an EC key without `y`.
+        let key = |value: serde_json::Value| -> Jwk { serde_json::from_value(value).unwrap() };
+        for (public, private, other) in [
+            (
+                json!({"kty": "XYZ", "x": "AQAB"}),
+                json!({"kty": "XYZ", "x": "AQAB", "d": "AQAB"}),
+                json!({"kty": "XYZ", "x": "AQAD"}),
+            ),
+            (
+                json!({"kty": "EC", "crv": "P-256", "x": "AQAB"}),
+                json!({"kty": "EC", "crv": "P-256", "x": "AQAB", "d": "AQAB"}),
+                json!({"kty": "EC", "crv": "P-256", "x": "AQAD"}),
+            ),
+        ] {
+            let public = key(public);
+            assert!(public.thumbprint_sha256().is_err(), "{public:?}");
+            assert!(same_key(&public, &public));
+            assert!(same_key(&public, &key(private)));
+            assert!(!same_key(&public, &key(other)));
+        }
+    }
 }

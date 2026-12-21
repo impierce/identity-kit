@@ -710,3 +710,19 @@ impl EnvelopedVc {
             .is_some_and(|(media_type, base64, _)| media_type == Self::SD_JWT_MEDIA_TYPE && !base64)
     }
 }
+
+#[cfg(all(test, feature = "sd-jwt"))]
+mod tests {
+    use super::EnvelopedVc;
+
+    #[test]
+    fn only_an_envelope_of_an_sd_jwt_holds_an_issuer_signed_jwt() {
+        let sd_jwt = EnvelopedVc::new(EnvelopedVc::SD_JWT_MEDIA_TYPE, "a.b.c~d~").unwrap();
+        assert_eq!(sd_jwt.sd_jwt_issuer_signed_jwt(), Some("a.b.c"));
+        let jwt = EnvelopedVc::new(EnvelopedVc::JWT_MEDIA_TYPE, "a.b.c").unwrap();
+        assert_eq!(jwt.sd_jwt_issuer_signed_jwt(), None);
+        let base64 =
+            EnvelopedVc::new(&format!("{};base64", EnvelopedVc::SD_JWT_MEDIA_TYPE), "YQ").unwrap();
+        assert_eq!(base64.sd_jwt_issuer_signed_jwt(), None);
+    }
+}

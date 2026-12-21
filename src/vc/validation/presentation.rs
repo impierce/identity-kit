@@ -362,11 +362,11 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
             // No status policy here: the status is checked below, for both kinds of entry.
             // One validation time for the key, the claims and the status.
             let time = options.credentials.time.pinned();
+            // Every algorithm: the one of the issuer-signed JWT was checked above.
             let sd_jwt_options = SdJwtValidationOptions {
                 time,
                 key_binding: options.key_binding.clone(),
                 key_binding_policy: options.key_binding_policy,
-                accepted_algorithms: options.credentials.accepted_algorithms.clone(),
                 ..SdJwtValidationOptions::default()
             };
             let validated = SdJwtCredentialValidator::new(

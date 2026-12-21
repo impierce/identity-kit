@@ -480,6 +480,43 @@ async fn without_an_issuer_other_references_go_to_the_fallback() {
     assert_eq!(resolved.key(), &keys.public);
 }
 
+/// A request made without a validation time is made at the current one.
+#[tokio::test]
+async fn a_request_without_a_time_is_made_at_the_current_one() {
+    struct Recording(std::sync::Mutex<Option<i64>>);
+    impl IssuerKeyPolicy for Recording {
+        fn resolver_for(
+            &self,
+            request: &KeyRequest<'_>,
+        ) -> Result<&dyn KeyResolver, PolicyRefusal> {
+            *self.0.lock().unwrap() = Some(request.now);
+            Ok(&JwkResolver)
+        }
+    }
+    let unix_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let keys = keys();
+    let reference = KeyReference::Jwk(Box::new(keys.public.clone()));
+    let resolver = PolicyKeyResolver::new(Recording(std::sync::Mutex::new(None)));
+
+    let before = unix_now();
+    let key = resolver
+        .resolve_key(&reference, KeyRole::Issuer)
+        .await
+        .unwrap();
+    let after = unix_now();
+    assert_eq!(key, keys.public);
+    let now = resolver.policy().0.lock().unwrap().unwrap();
+    assert!(
+        (before..=after).contains(&u64::try_from(now).unwrap()),
+        "{before} <= {now} <= {after}"
+    );
+}
+
 /// Holder keys go to the resolver for subject keys, whatever the Issuer, and are refused
 /// without one.
 #[tokio::test]
