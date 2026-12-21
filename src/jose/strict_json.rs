@@ -331,7 +331,7 @@ pub(crate) fn nests_deeper_than(value: &Value, limit: usize) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::from_slice;
+    use super::{CheckError, check, from_slice, members};
 
     #[test]
     fn values_parse_as_serde_json_parses_them() {
@@ -369,5 +369,45 @@ mod tests {
         for text in ["{} {}", "{}x", "{", "", "{\"a\":}"] {
             assert!(from_slice(text.as_bytes()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn the_bound_holds_the_named_member_only_and_to_more_elements_than_it() {
+        let bound = Some(("signatures", 2));
+        for text in [
+            r#"{"signatures":[{},{}]}"#,
+            r#"{"signatures":"none"}"#,
+            // Another member, of as many elements as it likes.
+            r#"{"other":[1,2,3],"signatures":[]}"#,
+            r#"{"nested":{"signatures":[1,2,3]}}"#,
+            "{}",
+        ] {
+            check(text.as_bytes(), bound).unwrap();
+        }
+        assert!(matches!(
+            check(br#"{"signatures":[{},{},{},{}]}"#, bound),
+            Err(CheckError::TooMany(4))
+        ));
+        // A bound of none: an absent or empty member is within it, one element is not.
+        check(b"{}", Some(("signatures", 0))).unwrap();
+        check(br#"{"signatures":[]}"#, Some(("signatures", 0))).unwrap();
+        assert!(matches!(
+            check(br#"{"signatures":[{}]}"#, Some(("signatures", 0))),
+            Err(CheckError::TooMany(1))
+        ));
+    }
+
+    #[test]
+    fn members_keeps_what_it_is_asked_for() {
+        let read = |text: &str| members(text.as_bytes(), &["a"], ("list", &["b"]), &["n"]);
+        assert_eq!(
+            read(r#"{"a":{"x":1},"n":[1,2],"skipped":{"y":2},"list":[{"b":1,"c":2},3]}"#).unwrap(),
+            json!({"a": {"x": 1}, "n": null, "list": [{"b": 1}, null]})
+        );
+        // What is no object, or no array where the elements are, is `null`.
+        assert_eq!(read("[1,{\"a\":2}]").unwrap(), json!(null));
+        assert_eq!(read("7").unwrap(), json!(null));
+        assert_eq!(read(r#"{"list":{"b":1}}"#).unwrap(), json!({"list": null}));
+        assert!(read(r#"{"a":1} x"#).is_err());
     }
 }

@@ -51,6 +51,11 @@ exclude_re = [
     # as the function with the feature has the same name.
     'src/keys/local\.rs:170:\d+: replace LocalKey::from_akp_jwk -> Result<Self, Unusable> with Ok\(Default::default\(\)\)',
 
+    # The stub without `x509`, which `--all-features` never builds and nothing reaches: without
+    # the feature no key binds to an SD-JWT that names no issuer, so no two of its signatures
+    # verify to be compared. Line-pinned, as the function with the feature has the same name.
+    'src/sd_jwt_vc/validation\.rs:1633:\d+: replace same_leaf_subject -> bool with true',
+
     # PKCS#11 paths SoftHSM cannot reach (both RSA mechanisms; no panics or cancellation).
     'src/keys/pkcs11\.rs:\d+:\d+: delete match arm JwsAlgorithm::PS256 in Pkcs11KeyStore::open_with',
     'src/keys/pkcs11\.rs:\d+:\d+: replace match guard e\.is_panic\(\) with (true|false) in Pkcs11KeyStore::blocking',
