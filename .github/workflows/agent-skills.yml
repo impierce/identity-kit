@@ -33,7 +33,24 @@ jobs:
           fi
           # The CLI is pinned here, unlike `skills@latest` by hand, so CI never runs a release
           # nobody has looked at. Bump it deliberately.
+          # `skills update` takes no `--agent`: it reinstalls each skill for the agents it detects,
+          # and for every agent it knows when it detects none, as on a fresh runner. That wrote a
+          # copy for an agent this repository doesn't use (`agent/skills/`). With `~/.claude`
+          # present it detects Claude Code, as on a contributor's machine, and installs to
+          # `.agents/skills/` and `.claude/skills/` only.
+          mkdir -p "$HOME/.claude"
           npx --yes skills@1.7.2 update --project --yes
+          # Fail rather than open a pull request that writes anywhere else, whatever a later CLI
+          # release detects.
+          # Paths unquoted and NUL-delimited: `git status` quotes one with a space in it. Nothing
+          # is staged, so no change is a rename.
+          unexpected="$(git ls-files -z --modified --deleted --others --exclude-standard \
+            | { grep -zvE '^(\.agents/skills/|\.claude/skills/|skills-lock\.json$)' || true; } | tr '\0' '\n')"
+          if [ -n "$unexpected" ]; then
+            echo "::error::The skills CLI changed files outside .agents/skills/, .claude/skills/ and skills-lock.json:"
+            echo "$unexpected"
+            exit 1
+          fi
           echo "changed=$([ -n "$(git status --porcelain)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       # An App token (unlike GITHUB_TOKEN) lets the pull request trigger QA.
       - if: steps.update.outputs.changed == 'true'
