@@ -83,6 +83,41 @@ async fn a_store_opens_new_sessions_after_the_token_closed_them() {
     store.delete(&key).await.unwrap();
 }
 
+/// Another PIN on the token, until this is dropped, also by a failing test.
+struct ChangedPin {
+    context: Pkcs11,
+    slot: Slot,
+    original: AuthPin,
+    changed: AuthPin,
+}
+
+impl ChangedPin {
+    fn new(store: &Pkcs11KeyStore, pin: &str) -> Self {
+        let this = Self {
+            context: Pkcs11::new(store.module()).unwrap(),
+            slot: Slot::try_from(store.slot()).unwrap(),
+            original: AuthPin::from(pin.to_owned()),
+            changed: AuthPin::from(format!("{pin}-changed")),
+        };
+        let session = this.context.open_rw_session(this.slot).unwrap();
+        session.set_pin(&this.original, &this.changed).unwrap();
+        this
+    }
+}
+
+impl Drop for ChangedPin {
+    fn drop(&mut self) {
+        let restored = self.context.open_rw_session(self.slot).and_then(|session| {
+            // Fails when the process is still logged in, which is as good.
+            let _ = session.login(UserType::User, Some(&self.changed));
+            session.set_pin(&self.changed, &self.original)
+        });
+        if let Err(error) = restored {
+            eprintln!("The token's PIN could not be restored: {error}");
+        }
+    }
+}
+
 /// A token locks after a few wrong PINs, so the store tries a refused one once, however often it
 /// is used afterwards.
 #[tokio::test]
@@ -95,24 +130,13 @@ async fn a_refused_pin_is_not_tried_again() {
     let label = std::env::var("PKCS11_TOKEN_LABEL").expect("PKCS11_TOKEN_LABEL is set");
     let pin = std::env::var("PKCS11_PIN").expect("PKCS11_PIN is set");
     let store = Pkcs11KeyStore::open(&module, label.as_str(), Some(&pin)).unwrap();
-    let context = Pkcs11::new(store.module()).unwrap();
-    let slot = Slot::try_from(store.slot()).unwrap();
-    let old = AuthPin::from(pin.clone());
-    let new = AuthPin::from("changed-1234".to_owned());
-    context
-        .open_rw_session(slot)
-        .unwrap()
-        .set_pin(&old, &new)
-        .unwrap();
+    let changed = ChangedPin::new(&store, &pin);
     log_out(&store);
 
     let first = store.exists(&KeyId::new("any")).await;
     let second = store.exists(&KeyId::new("any")).await;
 
-    // Restored before anything is asserted, for the tests that follow.
-    let session = context.open_rw_session(slot).unwrap();
-    session.login(UserType::User, Some(&new)).unwrap();
-    session.set_pin(&new, &old).unwrap();
+    drop(changed);
     let pkcs11 = |result: Result<bool, KeyStoreError>| match result {
         Err(KeyStoreError::Backend(source)) => *source.downcast::<Pkcs11Error>().unwrap(),
         other => panic!("expected a backend error, got {other:?}"),

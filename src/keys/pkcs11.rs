@@ -4,7 +4,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
@@ -345,8 +345,9 @@ struct Inner {
     key_pair_generation: Vec<MechanismType>,
     write_protected: bool,
     pool: Pool,
-    /// Whether the token refused the PIN, which is then not tried again.
-    pin_refused: AtomicBool,
+    /// Whether the token refused the PIN, which is then not tried again. Held for the whole login,
+    /// so that sessions logging in at the same time do not all try a wrong PIN.
+    pin_refused: Mutex<bool>,
     /// Held exclusively while this store generates or deletes a key, and shared by its other
     /// uses of the token; see [`TOKEN_WRITES`].
     writes: Arc<RwLock<()>>,
@@ -479,7 +480,7 @@ impl Pkcs11KeyStore {
                 available: Condvar::new(),
                 max: options.sessions,
             },
-            pin_refused: AtomicBool::new(false),
+            pin_refused: Mutex::new(false),
             options,
             algorithms,
             key_pair_generation,
@@ -517,7 +518,7 @@ impl Pkcs11KeyStore {
     ///
     /// Left out are the private keys the store has no name for or cannot use: without a label or
     /// with one that is not UTF-8, sharing their label with another private key, left behind by an
-    /// interrupted generation ([`STAGING_LABEL_PREFIX`]), or of a type or algorithm the store does
+    /// interrupted generation ([`STAGING_LABEL_PREFIX`]), not for signing (`CKA_SIGN`), or of a type or algorithm the store does
     /// not sign with.
     ///
     /// # Errors
@@ -633,7 +634,11 @@ impl Inner {
         let Some(pin) = &self.pin else {
             return Ok(());
         };
-        if self.pin_refused.load(Ordering::Relaxed) {
+        let mut refused = self
+            .pin_refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *refused {
             return Err(KeyStoreError::backend(Pkcs11Error::PinRefused));
         }
         match session.login(UserType::User, Some(pin)) {
@@ -645,8 +650,7 @@ impl Inner {
                     function: "C_Login",
                     source,
                 };
-                self.pin_refused
-                    .fetch_or(error.is_pin_refused(), Ordering::Relaxed);
+                *refused = error.is_pin_refused();
                 Err(KeyStoreError::backend(error))
             }
         }
@@ -768,6 +772,12 @@ impl Inner {
                 continue;
             };
             let id = KeyId::new(label);
+            let attributes = session
+                .get_attributes(*object, &[AttributeType::Sign])
+                .map_err(Pkcs11Error::call("C_GetAttributeValue"))?;
+            if attributes.contains(&Attribute::Sign(false)) {
+                continue;
+            }
             let kind = match key_kind(session, &id, *object) {
                 Ok(kind) => kind,
                 Err(KeyStoreError::InvalidKey { .. }) => continue,
@@ -1127,11 +1137,12 @@ impl Pool {
     fn discard_idle(&self) {
         let idle = {
             let mut state = self.lock();
-            let idle = std::mem::take(&mut state.idle);
-            state.open -= idle.len();
-            idle
+            std::mem::take(&mut state.idle)
         };
+        let closed = idle.len();
+        // Closed before their places are given away, so that no more than the maximum are open.
         drop(idle);
+        self.lock().open -= closed;
         self.available.notify_all();
     }
 

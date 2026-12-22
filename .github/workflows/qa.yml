@@ -106,7 +106,7 @@ jobs:
           echo "$KRYOPTIC_SHA256  /tmp/kryoptic.crate" | sha256sum --check
           tar -xzf /tmp/kryoptic.crate -C /tmp
           cd "/tmp/kryoptic-$KRYOPTIC_VERSION"
-          cargo build --release --locked --no-default-features --features standard,pqc
+          cargo build --release --locked --features pqc
       - name: Set up the token
         run: |
           export KRYOPTIC_CONF=/tmp/kryoptic.toml
