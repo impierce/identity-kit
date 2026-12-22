@@ -72,9 +72,9 @@ that ECDSA signatures are not DER, that ES256K signatures have a low `s`, exerci
 | `ES384`   | none in this crate    |         ❌         |         ❌         |                    ❌                     |
 | `RS256`   | `Rsa2048`, `Rsa4096`  |         ❌         |         ❌         | ✅ with `CKM_RSA_PKCS` (`rsa_algorithm`)  |
 | `PS256`   | `Rsa2048`, `Rsa4096`  |         ❌         |         ❌         | ✅ with `CKM_RSA_PKCS_PSS` (`rsa_algorithm`) |
-| `ML-DSA-44` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    |                    ❌                     |
-| `ML-DSA-65` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    |                    ❌                     |
-| `ML-DSA-87` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    |                    ❌                     |
+| `ML-DSA-44` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    | ✅ with `CKM_ML_DSA` (`ml-dsa`)           |
+| `ML-DSA-65` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    | ✅ with `CKM_ML_DSA` (`ml-dsa`)           |
+| `ML-DSA-87` | `Akp`               |   ✅ (`ml-dsa`)    |   ✅ (`ml-dsa`)    | ✅ with `CKM_ML_DSA` (`ml-dsa`)           |
 
 The software backends never sign with RSA: [ADR 0001](adr/0001-rsa-verification-only.md) keeps
 RSA private-key operations out of the crate. RSA signing belongs to an HSM or a cloud KMS
@@ -89,7 +89,7 @@ ML-DSA keys are `AKP` JWKs (RFC 9964): `alg` names the parameter set, `pub` is t
 `priv` the 32-byte seed, from which the software backends derive the key and check `pub` when it
 is loaded. Their signatures are hedged, FIPS 204's default: fresh randomness on every signature,
 even in a seeded `InMemoryKeyStore`, so the same input gives a different signature each time.
-`Pkcs11KeyStore` does not offer ML-DSA. A remote backend builds the JWK of its key with
+`Pkcs11KeyStore` signs the message itself with `CKM_ML_DSA`, hedged if the token can. A remote backend builds the JWK of its key with
 `Jwk::from_spki_der(KeyType::Akp, ..)` from the `SubjectPublicKeyInfo` its vault returns (AWS KMS
 `GetPublicKey`), which reads the parameter set from the RFC 9881 algorithm OID. If its signer caps
 the message size (AWS KMS signs at most 4096 bytes), it signs the external μ of the signing input
@@ -196,19 +196,31 @@ let store = Pkcs11KeyStore::open_with(
   check the PIN again.
 - **Sessions.** A pool of logged-in sessions, `4` by default; an operation waits when all are
   in use. Every operation runs on `tokio`'s blocking thread pool, since the module blocks, so
-  the store needs a `tokio` runtime.
+  the store needs a `tokio` runtime. A call into the module cannot be cancelled: one that hangs
+  keeps its thread and its session, so an application that gives up on slow calls should also
+  bound how many it starts. A session is checked with `C_GetSessionInfo` before it is reused: one
+  the token no longer knows, as after an HSM restarted, is replaced, and one that is no longer
+  logged in logs in again, since a token hides its private keys from it. When a token refuses the
+  PIN of an open store (`Pkcs11Error::is_pin_refused`), the store does not try it again
+  (`Pkcs11Error::PinRefused`), as tokens lock after a few wrong PINs; open a new store with the
+  right one.
 - **Algorithms.** Read from the module's mechanism list at `open`: `EdDSA` for `CKM_EDDSA`,
   `ES256` and (feature `secp256k1`) `ES256K` for `CKM_ECDSA`, `rsa_algorithm` for its RSA
-  mechanism. `algorithms(..)` narrows the list, for a module whose `CKM_ECDSA` has no
-  secp256k1, say. The store hashes in-process (SHA-256) and signs the hash: `CKM_ECDSA`,
-  `CKM_RSA_PKCS` over the SHA-256 `DigestInfo`, `CKM_RSA_PKCS_PSS` with SHA-256, MGF1-SHA-256
-  and a 32-byte salt; EdDSA signs the message with `CKM_EDDSA`. ECDSA signatures are the raw
-  `r || s` PKCS#11 returns; a secp256k1 `s` is normalized to the lower half of the order with
+  mechanism, and (feature `ml-dsa`) `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` for `CKM_ML_DSA`.
+  That is the mechanism of PKCS #11 v3.2; a module that offers ML-DSA under a mechanism number of
+  its vendor (`CKM_VENDOR_DEFINED`) is not used for it. `algorithms(..)` narrows the list, for a
+  module whose `CKM_ECDSA` has no secp256k1, say, as Kryoptic's. The store hashes in-process
+  (SHA-256) and signs the hash: `CKM_ECDSA`, `CKM_RSA_PKCS` over the SHA-256 `DigestInfo`,
+  `CKM_RSA_PKCS_PSS` with SHA-256, MGF1-SHA-256 and a 32-byte salt; EdDSA signs the message with
+  `CKM_EDDSA`, ML-DSA with `CKM_ML_DSA`. ECDSA signatures are the raw `r || s` PKCS#11 returns; a
+  secp256k1 `s` is normalized to the lower half of the order with
   `jose::normalize_ecdsa_signature`, as `k256` and Bitcoin require.
 - **RSA.** A PKCS#11 RSA key does not say whether it is for PKCS#1 v1.5 or PSS, so one
   algorithm per store, `RS256` by default: every RSA key's public JWK carries it, `sign`
   accepts only it for an RSA key and `generate` makes RSA keys (65537, 2048 or 4096 bits) for
   it.
+- **Listing.** `Pkcs11KeyStore::keys` lists the keys the store signs with, by id and algorithm.
+  Keys it cannot name or use are left out.
 - **Generate and delete.** Available unless the token is write-protected; `generate` needs the
   key type's key pair generation mechanism (`UnsupportedKeyType` otherwise). The key id of a
   generated key is the spec's label when set and the RFC 7638 thumbprint of the public key
@@ -239,3 +251,16 @@ cargo test --all-features --test keys_pkcs11 --test keys_pkcs11_login
 ```
 
 Without `PKCS11_MODULE` the PKCS#11 tests pass without doing anything.
+
+SoftHSM2 up to 2.7 has no ML-DSA. CI runs the same tests against
+[Kryoptic](https://github.com/latchset/kryoptic), a software token that has it when it is built
+with its `pqc` feature and OpenSSL 3.5 or later. It takes no secp256k1 key:
+
+```sh
+printf '[[slots]]\nslot = 1\ndbtype = "sqlite"\ndbargs = "%s/target/kryoptic.sql"\n' "$PWD" > target/kryoptic.toml
+export KRYOPTIC_CONF=$PWD/target/kryoptic.toml
+export PKCS11_MODULE=/path/to/libkryoptic_pkcs11.so PKCS11_TOKEN_LABEL=identity-kit PKCS11_PIN=12345678
+pkcs11-tool --module "$PKCS11_MODULE" --slot 1 --init-token --label identity-kit --so-pin 12345678
+pkcs11-tool --module "$PKCS11_MODULE" --slot 1 --init-pin --login --login-type so --so-pin 12345678 --pin 12345678
+PKCS11_EXPECT_ML_DSA=1 PKCS11_NO_SECP256K1=1 cargo test --all-features --test keys_pkcs11 --test keys_pkcs11_login
+```

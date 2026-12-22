@@ -1,18 +1,23 @@
 //! `Pkcs11KeyStore`: keys in a PKCS#11 token, an HSM or a software token such as SoftHSM2.
 
 use core::fmt;
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::error::{Error as CryptokiError, RvError};
+use cryptoki::mechanism::dsa::{HedgeType, SignAdditionalContext};
 use cryptoki::mechanism::eddsa::{EddsaParams, EddsaSignatureScheme};
 use cryptoki::mechanism::rsa::{PkcsMgfType, PkcsPssParams};
 use cryptoki::mechanism::{Mechanism, MechanismType};
-use cryptoki::object::{Attribute, AttributeType, KeyType as CkKeyType, ObjectClass, ObjectHandle};
-use cryptoki::session::{Session, UserType};
+use cryptoki::object::{
+    Attribute, AttributeType, KeyType as CkKeyType, MlDsaParameterSetType, ObjectClass,
+    ObjectHandle, ParameterSetType,
+};
+use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
 use sha2::{Digest as _, Sha256};
@@ -202,6 +207,12 @@ pub enum Pkcs11Error {
         #[source]
         source: CryptokiError,
     },
+    /// The token refused the PIN when a session logged in before, so it was not tried again: a
+    /// token locks after a few wrong PINs. Open a new store with the right PIN.
+    #[error(
+        "PKCS#11 token refused the PIN before; it is not tried again, so the token stays unlocked"
+    )]
+    PinRefused,
     /// The module returned a signature of another length than the algorithm's JWS form has.
     #[error("PKCS#11 module returned a {actual}-byte signature for {alg}, expected {expected}")]
     SignatureLength {
@@ -220,6 +231,26 @@ impl Pkcs11Error {
         move |source| KeyStoreError::backend(Self::Call { function, source })
     }
 
+    /// Whether the token refused the PIN: it is wrong, expired or locked. Trying the same PIN
+    /// again does not help, and locks a token after a few times.
+    pub fn is_pin_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::PinRefused
+                | Self::Call {
+                    source: CryptokiError::Pkcs11(
+                        RvError::PinIncorrect
+                            | RvError::PinInvalid
+                            | RvError::PinLenRange
+                            | RvError::PinExpired
+                            | RvError::PinLocked,
+                        _
+                    ),
+                    ..
+                }
+        )
+    }
+
     /// Whether the session the error came from is unusable from now on.
     fn closes_session(&self) -> bool {
         matches!(
@@ -230,7 +261,8 @@ impl Pkcs11Error {
                         | RvError::SessionClosed
                         | RvError::DeviceRemoved
                         | RvError::DeviceError
-                        | RvError::TokenNotPresent,
+                        | RvError::TokenNotPresent
+                        | RvError::UserNotLoggedIn,
                     _
                 ),
                 ..
@@ -249,14 +281,17 @@ impl Pkcs11Error {
 /// Signing happens in the module. The store hashes in-process and signs the hash with
 /// `CKM_ECDSA` (ES256, ES256K), `CKM_RSA_PKCS` over a SHA-256 `DigestInfo` (RS256) or
 /// `CKM_RSA_PKCS_PSS` with SHA-256, MGF1-SHA-256 and a 32-byte salt (PS256); EdDSA signs the
-/// message itself with `CKM_EDDSA`. ECDSA signatures come back as raw `r || s`, the JWS form.
+/// message itself with `CKM_EDDSA`, and ML-DSA with `CKM_ML_DSA`, pure ML-DSA with the empty
+/// context string as RFC 9964 §5 asks. ECDSA signatures come back as raw `r || s`, the JWS form.
 ///
 /// What the store signs with is read from the module's mechanism list when it is opened:
 /// `EdDSA` when the module has `CKM_EDDSA`, `ES256` and (feature `secp256k1`) `ES256K` when it
-/// has `CKM_ECDSA`, and [`rsa_algorithm`](Pkcs11KeyStoreOptions::rsa_algorithm) when it has the
-/// matching RSA mechanism. [`Pkcs11KeyStoreOptions::algorithms`] narrows the list. The store
+/// has `CKM_ECDSA`, [`rsa_algorithm`](Pkcs11KeyStoreOptions::rsa_algorithm) when it has the
+/// matching RSA mechanism, and (feature `ml-dsa`) `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` when
+/// it has `CKM_ML_DSA`, the mechanism of PKCS #11 v3.2; a vendor's own ML-DSA mechanism is not
+/// used. [`Pkcs11KeyStoreOptions::algorithms`] narrows the list. The store
 /// generates and deletes keys unless the token is write-protected; a generated key is an
-/// Ed25519, P-256, secp256k1 or RSA (65537) key pair stored on the token, the private key
+/// Ed25519, P-256, secp256k1, RSA (65537) or ML-DSA key pair stored on the token, the private key
 /// sensitive and not extractable. The key id of a generated key is the spec's label when set
 /// and the RFC 7638 thumbprint of the public key otherwise; such a key is generated under a
 /// label starting with [`STAGING_LABEL_PREFIX`] and relabelled once its thumbprint is known,
@@ -266,10 +301,13 @@ impl Pkcs11Error {
 /// The module's functions block, so every operation runs on `tokio`'s blocking thread pool;
 /// the store needs a `tokio` runtime. It keeps a pool of logged-in sessions
 /// ([`Pkcs11KeyStoreOptions::sessions`]) and an operation that finds all of them busy waits
-/// for one. A module is loaded and initialized when the first store on it is opened, shared
-/// by every later store on the same path, and never finalized or unloaded before the process
-/// ends. The PIN is kept in memory for logging in
-/// new sessions and zeroized when the store is dropped.
+/// for one. A session is checked before it is reused: one the token no longer knows, after an
+/// HSM restarted for instance, is replaced, and one that is no longer logged in logs in again. A
+/// PIN the token refuses is not tried a second time ([`Pkcs11Error::PinRefused`]).
+///
+/// A module is loaded and initialized when the first store on it is opened, shared by every later
+/// store on the same path, and never finalized or unloaded before the process ends. The PIN is
+/// kept in memory for logging in new sessions and zeroized when the store is dropped.
 ///
 /// # Examples
 ///
@@ -307,9 +345,21 @@ struct Inner {
     key_pair_generation: Vec<MechanismType>,
     write_protected: bool,
     pool: Pool,
+    /// Whether the token refused the PIN, which is then not tried again.
+    pin_refused: AtomicBool,
     /// Held exclusively while this store generates or deletes a key, and shared by its other
     /// uses of the token; see [`TOKEN_WRITES`].
     writes: Arc<RwLock<()>>,
+}
+
+/// A key on a token, as [`Pkcs11KeyStore::keys`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pkcs11Key {
+    /// The key's id, its label.
+    pub id: KeyId,
+    /// The algorithm the store signs with it.
+    pub alg: JwsAlgorithm,
 }
 
 /// The logged-in sessions.
@@ -400,6 +450,9 @@ impl Pkcs11KeyStore {
         if mechanisms.contains(&rsa_mechanism) {
             algorithms.push(options.rsa_algorithm);
         }
+        if cfg!(feature = "ml-dsa") && mechanisms.contains(&MechanismType::ML_DSA) {
+            algorithms.extend(ML_DSA.iter().map(|(alg, ..)| *alg));
+        }
         if let Some(wanted) = &options.algorithms {
             algorithms.retain(|alg| wanted.contains(alg));
         }
@@ -407,6 +460,7 @@ impl Pkcs11KeyStore {
             MechanismType::ECC_EDWARDS_KEY_PAIR_GEN,
             MechanismType::ECC_KEY_PAIR_GEN,
             MechanismType::RSA_PKCS_KEY_PAIR_GEN,
+            MechanismType::ML_DSA_KEY_PAIR_GEN,
         ]
         .into_iter()
         .filter(|mechanism| mechanisms.contains(mechanism))
@@ -425,13 +479,14 @@ impl Pkcs11KeyStore {
                 available: Condvar::new(),
                 max: options.sessions,
             },
+            pin_refused: AtomicBool::new(false),
             options,
             algorithms,
             key_pair_generation,
             write_protected,
         };
         // Open and log in one session now, so that a wrong PIN fails here and not on first use.
-        let session = inner.open_session()?;
+        let session = inner.session()?;
         inner.pool.release(session);
         Ok(Self {
             inner: Arc::new(inner),
@@ -456,6 +511,21 @@ impl Pkcs11KeyStore {
     /// The options the store was opened with.
     pub fn options(&self) -> &Pkcs11KeyStoreOptions {
         &self.inner.options
+    }
+
+    /// The keys on the token the store signs with, in no particular order.
+    ///
+    /// Left out are the private keys the store has no name for or cannot use: without a label or
+    /// with one that is not UTF-8, sharing their label with another private key, left behind by an
+    /// interrupted generation ([`STAGING_LABEL_PREFIX`]), or of a type or algorithm the store does
+    /// not sign with.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Backend`] when the token cannot be searched.
+    pub async fn keys(&self) -> Result<Vec<Pkcs11Key>, KeyStoreError> {
+        self.blocking(|inner| inner.reading(|session| inner.keys(session)))
+            .await
     }
 
     /// Runs `f` on the blocking pool with a reference to the store's state.
@@ -554,15 +624,65 @@ impl Inner {
             self.context.open_rw_session(self.slot)
         }
         .map_err(Pkcs11Error::call("C_OpenSession"))?;
-        if let Some(pin) = &self.pin {
-            match session.login(UserType::User, Some(pin)) {
-                // The login state is the application's, not the session's: once one session
-                // of this process is logged in, so are the others.
-                Ok(()) | Err(CryptokiError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {}
-                Err(source) => return Err(Pkcs11Error::call("C_Login")(source)),
+        self.log_in(&session)?;
+        Ok(session)
+    }
+
+    /// Logs in when the store has a PIN, unless the token refused that PIN before.
+    fn log_in(&self, session: &Session) -> Result<(), KeyStoreError> {
+        let Some(pin) = &self.pin else {
+            return Ok(());
+        };
+        if self.pin_refused.load(Ordering::Relaxed) {
+            return Err(KeyStoreError::backend(Pkcs11Error::PinRefused));
+        }
+        match session.login(UserType::User, Some(pin)) {
+            // The login state is the application's, not the session's: once one session
+            // of this process is logged in, so are the others.
+            Ok(()) | Err(CryptokiError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => Ok(()),
+            Err(source) => {
+                let error = Pkcs11Error::Call {
+                    function: "C_Login",
+                    source,
+                };
+                self.pin_refused
+                    .fetch_or(error.is_pin_refused(), Ordering::Relaxed);
+                Err(KeyStoreError::backend(error))
             }
         }
-        Ok(session)
+    }
+
+    /// Makes a session that was idle ready for use: logged in again when it no longer is. `false`
+    /// when the token no longer knows it.
+    ///
+    /// Without this, a token that logged the process out would hide its private keys, and they
+    /// would look deleted.
+    fn revive(&self, session: &Session) -> Result<bool, KeyStoreError> {
+        let Ok(info) = session.get_session_info() else {
+            return Ok(false);
+        };
+        match info.session_state() {
+            SessionState::RoPublic | SessionState::RwPublic => self.log_in(session).map(|()| true),
+            _ => Ok(true),
+        }
+    }
+
+    /// A session ready for use: an idle one the token still knows, else a new one.
+    fn session(&self) -> Result<Session, KeyStoreError> {
+        loop {
+            let (session, new) = self.pool.acquire(|| self.open_session())?;
+            if new {
+                return Ok(session);
+            }
+            match self.revive(&session) {
+                Ok(true) => return Ok(session),
+                Ok(false) => self.pool.discard(session),
+                Err(error) => {
+                    self.pool.discard(session);
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Runs `f` with a session, sharing the token's lock with the store's other reads; see
@@ -591,12 +711,12 @@ impl Inner {
 
     /// Runs `f` with a session from the pool, opening one if none is idle and fewer than the
     /// maximum are open, and waiting otherwise. A session an error made unusable is dropped
-    /// instead of returned.
+    /// instead of returned, along with the idle ones, which the same error most likely took.
     fn with_session<T>(
         &self,
         f: impl FnOnce(&Session) -> Result<T, KeyStoreError>,
     ) -> Result<T, KeyStoreError> {
-        let session = self.pool.acquire(|| self.open_session())?;
+        let session = self.session()?;
         let result = f(&session);
         let dead = matches!(
             &result,
@@ -605,6 +725,7 @@ impl Inner {
         );
         if dead {
             self.pool.discard(session);
+            self.pool.discard_idle();
         } else {
             self.pool.release(session);
         }
@@ -618,7 +739,46 @@ impl Inner {
             KeyKind::P256 => JwsAlgorithm::ES256,
             KeyKind::Secp256k1 => JwsAlgorithm::ES256K,
             KeyKind::Rsa => self.options.rsa_algorithm,
+            KeyKind::MlDsa(alg) => alg,
         }
+    }
+
+    /// [`Pkcs11KeyStore::keys`] on `session`.
+    fn keys(&self, session: &Session) -> Result<Vec<Pkcs11Key>, KeyStoreError> {
+        let objects = session
+            .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
+            .map_err(Pkcs11Error::call("C_FindObjects"))?;
+        let mut labels: HashMap<String, Vec<ObjectHandle>> = HashMap::new();
+        for object in objects {
+            let attributes = session
+                .get_attributes(object, &[AttributeType::Label])
+                .map_err(Pkcs11Error::call("C_GetAttributeValue"))?;
+            if let Some(Attribute::Label(label)) = attributes.into_iter().next()
+                && let Ok(label) = String::from_utf8(label)
+                && !label.is_empty()
+                && !label.starts_with(STAGING_LABEL_PREFIX)
+            {
+                labels.entry(label).or_default().push(object);
+            }
+        }
+
+        let mut keys = Vec::new();
+        for (label, objects) in labels {
+            let [object] = objects.as_slice() else {
+                continue;
+            };
+            let id = KeyId::new(label);
+            let kind = match key_kind(session, &id, *object) {
+                Ok(kind) => kind,
+                Err(KeyStoreError::InvalidKey { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            let alg = self.algorithm_of(kind);
+            if self.algorithms.contains(&alg) {
+                keys.push(Pkcs11Key { id, alg });
+            }
+        }
+        Ok(keys)
     }
 
     /// [`KeyStore::public_jwk`] on `session`.
@@ -676,6 +836,15 @@ impl Inner {
                 };
                 Jwk::from_rsa_public(&n, &e).map_err(not_a_jwk)?
             }
+            KeyKind::MlDsa(alg) => {
+                let attributes = session
+                    .get_attributes(public, &[AttributeType::Value])
+                    .map_err(Pkcs11Error::call("C_GetAttributeValue"))?;
+                let Some(Attribute::Value(value)) = attributes.into_iter().next() else {
+                    return Err(invalid("the public key object has no CKA_VALUE"));
+                };
+                Jwk::from_ml_dsa_public(alg, &value).map_err(not_a_jwk)?
+            }
             KeyKind::Ed25519 | KeyKind::P256 | KeyKind::Secp256k1 => {
                 let point = ec_point(session, key, public, kind)?;
                 match kind {
@@ -687,7 +856,7 @@ impl Inner {
                     KeyKind::Secp256k1 => {
                         return Err(invalid("secp256k1 keys need the `secp256k1` feature"));
                     }
-                    KeyKind::Rsa => unreachable!("matched above"),
+                    KeyKind::Rsa | KeyKind::MlDsa(_) => unreachable!("matched above"),
                 }
             }
         };
@@ -759,9 +928,18 @@ impl Inner {
                     .sign(&Mechanism::RsaPkcs, private, &digest_info)
                     .map_err(Pkcs11Error::call("C_Sign"))?
             }
+            // No parameters: pure ML-DSA with the empty context string, hedged if the token can.
+            KeyKind::MlDsa(_) => session
+                .sign(
+                    &Mechanism::MlDsa(SignAdditionalContext::new(HedgeType::Preferred, None)),
+                    private,
+                    data,
+                )
+                .map_err(Pkcs11Error::call("C_Sign"))?,
         };
         if let Some(expected) = match kind {
             KeyKind::Ed25519 | KeyKind::P256 | KeyKind::Secp256k1 => Some(64),
+            KeyKind::MlDsa(alg) => ml_dsa(alg).map(|(_, _, length)| length),
             KeyKind::Rsa => None,
         } && signature.len() != expected
         {
@@ -824,8 +1002,18 @@ impl Inner {
                     ],
                 )
             }
-            // No ML-DSA algorithm is ever in `self.algorithms`, so the check above refuses first.
-            KeyType::Akp => return Err(KeyStoreError::UnsupportedKeyType(spec.key_type)),
+            KeyType::Akp => {
+                let (_, parameter_set, _) =
+                    ml_dsa(spec.alg).ok_or(KeyStoreError::UnsupportedAlgorithm(spec.alg))?;
+                (
+                    Mechanism::MlDsaKeyPairGen,
+                    MechanismType::ML_DSA_KEY_PAIR_GEN,
+                    vec![
+                        Attribute::KeyType(CkKeyType::ML_DSA),
+                        Attribute::ParameterSet(parameter_set.into()),
+                    ],
+                )
+            }
         };
         if !self.key_pair_generation.contains(&generation) {
             return Err(KeyStoreError::UnsupportedKeyType(spec.key_type));
@@ -897,20 +1085,20 @@ impl Inner {
 
 impl Pool {
     /// A session from the pool: an idle one, else a new one from `open` while fewer than the
-    /// maximum are open, else the next one returned.
+    /// maximum are open, else the next one returned. The flag tells whether it is a new one.
     fn acquire(
         &self,
         open: impl FnOnce() -> Result<Session, KeyStoreError>,
-    ) -> Result<Session, KeyStoreError> {
+    ) -> Result<(Session, bool), KeyStoreError> {
         let mut state = self.lock();
         loop {
             if let Some(session) = state.idle.pop() {
-                return Ok(session);
+                return Ok((session, false));
             }
             if state.open < self.max {
                 state.open += 1;
                 drop(state);
-                return open().inspect_err(|_| {
+                return open().map(|session| (session, true)).inspect_err(|_| {
                     self.lock().open -= 1;
                     self.available.notify_one();
                 });
@@ -933,6 +1121,18 @@ impl Pool {
         drop(session);
         self.lock().open -= 1;
         self.available.notify_one();
+    }
+
+    /// Drops the idle sessions, making room for new ones.
+    fn discard_idle(&self) {
+        let idle = {
+            let mut state = self.lock();
+            let idle = std::mem::take(&mut state.idle);
+            state.open -= idle.len();
+            idle
+        };
+        drop(idle);
+        self.available.notify_all();
     }
 
     /// The pool's state, poison or not.
@@ -1009,6 +1209,33 @@ enum KeyKind {
     P256,
     Secp256k1,
     Rsa,
+    /// An ML-DSA key of the parameter set the algorithm names, one of [`ML_DSA`].
+    MlDsa(JwsAlgorithm),
+}
+
+/// The ML-DSA algorithms with their `CKA_PARAMETER_SET` and the length of their signatures
+/// (`sigEncode`, FIPS 204 Table 2).
+const ML_DSA: [(JwsAlgorithm, MlDsaParameterSetType, usize); 3] = [
+    (
+        JwsAlgorithm::MlDsa44,
+        MlDsaParameterSetType::ML_DSA_44,
+        2420,
+    ),
+    (
+        JwsAlgorithm::MlDsa65,
+        MlDsaParameterSetType::ML_DSA_65,
+        3309,
+    ),
+    (
+        JwsAlgorithm::MlDsa87,
+        MlDsaParameterSetType::ML_DSA_87,
+        4627,
+    ),
+];
+
+/// The entry of `alg` in [`ML_DSA`].
+fn ml_dsa(alg: JwsAlgorithm) -> Option<(JwsAlgorithm, MlDsaParameterSetType, usize)> {
+    ML_DSA.into_iter().find(|(known, ..)| *known == alg)
 }
 
 /// Finds the slot holding `token`, with the token's label and whether it is write-protected.
@@ -1143,7 +1370,24 @@ fn key_kind(
             Some(_) => Err(invalid("the Edwards curve is not Ed25519")),
             None => Err(invalid("the Edwards key has no CKA_EC_PARAMS")),
         },
-        Some(_) => Err(invalid("the key type is not RSA, EC or EC_EDWARDS")),
+        Some(CkKeyType::ML_DSA) => {
+            // Asked for apart from the others: a module without PKCS #11 v3.2 does not know the
+            // attribute.
+            let attributes = session
+                .get_attributes(object, &[AttributeType::ParameterSet])
+                .map_err(Pkcs11Error::call("C_GetAttributeValue"))?;
+            let Some(Attribute::ParameterSet(set)) = attributes.into_iter().next() else {
+                return Err(invalid("the ML-DSA key has no CKA_PARAMETER_SET"));
+            };
+            ML_DSA
+                .into_iter()
+                .find(|(_, known, _)| ParameterSetType::from(*known) == set)
+                .map(|(alg, ..)| KeyKind::MlDsa(alg))
+                .ok_or_else(|| {
+                    invalid("the parameter set is not ML-DSA-44, ML-DSA-65 or ML-DSA-87")
+                })
+        }
+        Some(_) => Err(invalid("the key type is not RSA, EC, EC_EDWARDS or ML_DSA")),
         None => Err(invalid("the object has no CKA_KEY_TYPE")),
     }
 }
@@ -1178,7 +1422,7 @@ fn ec_point_bytes(encoded: &[u8], kind: KeyKind) -> Option<&[u8]> {
     let fits = |point: &[u8]| match kind {
         KeyKind::Ed25519 => point.len() == 32,
         KeyKind::P256 | KeyKind::Secp256k1 => point.len() == 65 && point[0] == 0x04,
-        KeyKind::Rsa => false,
+        KeyKind::Rsa | KeyKind::MlDsa(_) => false,
     };
     match der_octet_string(encoded) {
         Some(content) if fits(content) => Some(content),
@@ -1398,6 +1642,26 @@ mod tests {
     }
 
     #[test]
+    fn errors_that_refuse_the_pin_are_known() {
+        let call = |rv| Pkcs11Error::Call {
+            function: "C_Login",
+            source: CryptokiError::Pkcs11(rv, cryptoki::context::Function::Login),
+        };
+        for refusal in [
+            RvError::PinIncorrect,
+            RvError::PinInvalid,
+            RvError::PinLenRange,
+            RvError::PinExpired,
+            RvError::PinLocked,
+        ] {
+            assert!(call(refusal).is_pin_refused(), "{refusal:?}");
+        }
+        assert!(Pkcs11Error::PinRefused.is_pin_refused());
+        assert!(!call(RvError::DeviceError).is_pin_refused());
+        assert!(!Pkcs11Error::TokenNotFound(Pkcs11Token::Slot(1)).is_pin_refused());
+    }
+
+    #[test]
     fn errors_that_close_a_session_are_known() {
         let call = |rv| Pkcs11Error::Call {
             function: "C_Sign",
@@ -1405,6 +1669,7 @@ mod tests {
         };
         assert!(call(RvError::SessionHandleInvalid).closes_session());
         assert!(call(RvError::DeviceRemoved).closes_session());
+        assert!(call(RvError::UserNotLoggedIn).closes_session());
         assert!(!call(RvError::KeyHandleInvalid).closes_session());
         assert!(!Pkcs11Error::TokenNotFound(Pkcs11Token::Slot(1)).closes_session());
         assert_eq!(

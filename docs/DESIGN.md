@@ -226,7 +226,7 @@ Designed for remote signers first:
 - Private keys never leave the backend; `sign` is remote and async.
 - Generation is optional: a KMS or HSM is usually provisioned out of band.
 - One algorithm per key. Backends declare which algorithms they support (PKCS#11: Ed25519, ECDSA,
-  RSA depending on the module; the in-memory and software stores: EdDSA, ES256, ES256K and
+  RSA, ML-DSA depending on the module; the in-memory and software stores: EdDSA, ES256, ES256K and
   ML-DSA-44/65/87, each behind its feature).
 - Backends convert their native signature encoding (such as DER-encoded ECDSA) to raw `r || s`.
 - Callers cache public keys; a round trip per `kid` lookup is unacceptable.
@@ -514,7 +514,7 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
 - DID documents: W3C DID Core JSON representation; did:key, did:jwk, did:web vectors.
 - JOSE: RFC 7515/7517/7638 vectors; cross-verification against `jsonwebtoken` where it supports the
   algorithm and against `k256` for ES256K.
-- Key stores: `keys::testsuite` against every backend; PKCS#11 against SoftHSM2 in CI.
+- Key stores: `keys::testsuite` against every backend; PKCS#11 against SoftHSM2 and Kryoptic in CI.
 - Credentials: DIF DID configuration and Linked Verifiable Presentation examples; SD-JWT VC draft examples; the `openid4vc` test suite
   once ported.
 - Determinism: same inputs produce byte-identical documents and configuration resources.

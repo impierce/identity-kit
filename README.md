@@ -21,7 +21,7 @@ Add it to a project with `cargo add identity-kit`. The API reference is on [docs
 - ✅ JWK, compact JWS and the JWS JSON Serialization with several signatures ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515), [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)) with EdDSA, ECDSA, RSA and ML-DSA ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) verification
 - ✅ Compact JWE ([RFC 7516](https://www.rfc-editor.org/rfc/rfc7516)) with ECDH-ES on P-256 and AES-GCM, for the encrypted responses the [OpenID4VC High Assurance Interoperability Profile](https://openid.net/specs/openid4vc-high-assurance-interoperability-profile-1_0.html) requires
 - ✅ `KeyStore` trait designed for remote signers, with in-memory and file-based backends
-- ✅ PKCS#11 key store backend, tested against SoftHSM2
+- ✅ PKCS#11 key store backend, tested against SoftHSM2 and Kryoptic
 - ✅ `Identity` trait for the signing party: the identifier, `kid` and signer for a negotiated identifier kind and algorithm, with `KeyStoreIdentity` over any key store
 - ✅ `DidResolver` and `DidProducer` traits with a `Resolver` registry, document cache and DID URL dereferencing
 - ✅ `KeyReference` and `KeyResolver`: a token's key found from a DID URL `kid`, a `#fragment` relative to a DID `iss`, a `jwk` header, `cnf`, the JWT VC issuer metadata of an HTTPS `iss`, or an `x5c` certificate chain
@@ -75,7 +75,7 @@ The crate ships vendor-neutral backends; a cloud KMS or HSM backend implements t
 | ------------------ | ----------- | -------------------------------------- | :-------: | :-----: | --------------------------------------- |
 | `InMemoryKeyStore` | `in-memory` | Process memory, zeroized on drop       |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`), ML-DSA-44/65/87 (`ml-dsa`) |
 | `SoftwareKeyStore` | `software`  | A private JWK set file, permission-checked, atomically rewritten |    ✅     |   ✅    | EdDSA, ES256, ES256K (`secp256k1`), ML-DSA-44/65/87 (`ml-dsa`) |
-| `Pkcs11KeyStore`   | `pkcs11`    | A PKCS#11 token: an HSM, a smart card, SoftHSM2 | ✅ unless write-protected | ✅ unless write-protected | What the module offers: EdDSA, ES256, ES256K (`secp256k1`), RS256 or PS256 |
+| `Pkcs11KeyStore`   | `pkcs11`    | A PKCS#11 token: an HSM, a smart card, SoftHSM2 | ✅ unless write-protected | ✅ unless write-protected | What the module offers: EdDSA, ES256, ES256K (`secp256k1`), RS256 or PS256, ML-DSA (`ml-dsa`) |
 
 Neither software backend signs with RSA: see [ADR 0001](https://github.com/impierce/identity-kit/blob/HEAD/docs/adr/0001-rsa-verification-only.md); the PKCS#11 backend signs RSA in the module.
 The full contract, with the error vocabulary and the algorithm matrix, is in [`docs/key-stores.md`](https://github.com/impierce/identity-kit/blob/HEAD/docs/key-stores.md).
