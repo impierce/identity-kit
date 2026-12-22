@@ -58,7 +58,8 @@ pub use in_memory::InMemoryKeyStore;
 #[cfg(feature = "pkcs11")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pkcs11")))]
 pub use pkcs11::{
-    Pkcs11Error, Pkcs11KeyStore, Pkcs11KeyStoreOptions, Pkcs11Token, STAGING_LABEL_PREFIX,
+    Pkcs11Error, Pkcs11Key, Pkcs11KeyStore, Pkcs11KeyStoreOptions, Pkcs11Token,
+    STAGING_LABEL_PREFIX,
 };
 pub use signer::KeySigner;
 #[cfg(feature = "software")]

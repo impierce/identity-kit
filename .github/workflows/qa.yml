@@ -81,6 +81,49 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: cargo test --all-features --locked
 
+  # SoftHSM2 has no ML-DSA, so the PKCS#11 tests run against Kryoptic too. It needs OpenSSL 3.5,
+  # which Debian 13 has and the runner does not.
+  kryoptic:
+    name: PKCS#11 with ML-DSA (Kryoptic)
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    env:
+      KRYOPTIC_VERSION: 1.5.5
+      KRYOPTIC_SHA256: be84b6ce029b23da0698dc305e6867cdc15d186c7b5c335aaff82928e9eb8c87
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang libclang-dev libsqlite3-dev libssl-dev opensc pkg-config
+      - name: Build Kryoptic
+        run: |
+          curl -sSfL -o /tmp/kryoptic.crate "https://static.crates.io/crates/kryoptic/kryoptic-$KRYOPTIC_VERSION.crate"
+          echo "$KRYOPTIC_SHA256  /tmp/kryoptic.crate" | sha256sum --check
+          tar -xzf /tmp/kryoptic.crate -C /tmp
+          cd "/tmp/kryoptic-$KRYOPTIC_VERSION"
+          cargo build --release --locked --features pqc
+      - name: Set up the token
+        run: |
+          export KRYOPTIC_CONF=/tmp/kryoptic.toml
+          export PKCS11_MODULE="/tmp/kryoptic-$KRYOPTIC_VERSION/target/release/libkryoptic_pkcs11.so"
+          printf '[[slots]]\nslot = 1\ndbtype = "sqlite"\ndbargs = "/tmp/kryoptic.sql"\n' > "$KRYOPTIC_CONF"
+          pkcs11-tool --module "$PKCS11_MODULE" --slot 1 --init-token --label identity-kit --so-pin 12345678
+          pkcs11-tool --module "$PKCS11_MODULE" --slot 1 --init-pin --login --login-type so --so-pin 12345678 --pin 12345678
+          {
+            echo "KRYOPTIC_CONF=$KRYOPTIC_CONF"
+            echo "PKCS11_MODULE=$PKCS11_MODULE"
+            echo "PKCS11_TOKEN_LABEL=identity-kit"
+            echo "PKCS11_PIN=12345678"
+            echo "PKCS11_EXPECT_ML_DSA=1"
+            echo "PKCS11_NO_SECP256K1=1"
+          } >> "$GITHUB_ENV"
+      - run: cargo test --all-features --locked --test keys_pkcs11 --test keys_pkcs11_login
+
   docs:
     name: Docs
     runs-on: ubuntu-latest
@@ -226,7 +269,7 @@ jobs:
   qa:
     name: QA
     if: always()
-    needs: [fmt, clippy, test, docs, msrv, layers, features, publish, semver]
+    needs: [fmt, clippy, test, kryoptic, docs, msrv, layers, features, publish, semver]
     runs-on: ubuntu-latest
     steps:
       # `semver` runs on pull requests only.

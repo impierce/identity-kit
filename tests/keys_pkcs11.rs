@@ -1,7 +1,8 @@
 //! `Pkcs11KeyStore` against a live PKCS#11 module, SoftHSM2 in CI.
 //!
 //! The module, token and PIN come from `PKCS11_MODULE`, `PKCS11_TOKEN_LABEL` and `PKCS11_PIN`;
-//! without `PKCS11_MODULE` every test here passes without doing anything. The tests share one
+//! without `PKCS11_MODULE` every test here passes without doing anything. `PKCS11_EXPECT_ML_DSA` says
+//! the module must have ML-DSA, `PKCS11_NO_SECP256K1` that its `CKM_ECDSA` takes no secp256k1 key. The tests share one
 //! token and run in parallel, so each uses labels of its own. The wrong-PIN check is in
 //! `keys_pkcs11_login.rs`, a process of its own, because a PKCS#11 login is the application's.
 
@@ -16,7 +17,7 @@ use identity_kit::jose::{
     CompactJws, DefaultVerifier, JwsAlgorithm, JwsHeader, JwsVerifier as _, KeyType, encode_compact,
 };
 use identity_kit::keys::{
-    KeyId, KeySigner, KeySpec, KeyStore, KeyStoreError, Pkcs11Error, Pkcs11KeyStore,
+    KeyId, KeySigner, KeySpec, KeyStore, KeyStoreError, Pkcs11Error, Pkcs11Key, Pkcs11KeyStore,
     Pkcs11KeyStoreOptions, Pkcs11Token, testsuite,
 };
 
@@ -101,7 +102,14 @@ async fn the_suite_passes_against_the_token() {
     let token = token!();
     let _shared = TOKEN.read().await;
     let _suite = SUITE.lock().await;
-    let store = open(&token);
+    let secp256k1 = std::env::var_os("PKCS11_NO_SECP256K1").is_none();
+    let store = if secp256k1 {
+        open(&token)
+    } else {
+        let mut algorithms = open(&token).capabilities().algorithms;
+        algorithms.retain(|alg| *alg != JwsAlgorithm::ES256K);
+        open_with(&token, Pkcs11KeyStoreOptions::new().algorithms(algorithms))
+    };
     remove(&store, &["identity-kit-testsuite-eddsa"]).await;
     let capabilities = store.capabilities();
     assert!(capabilities.remote, "signing leaves the process");
@@ -115,7 +123,7 @@ async fn the_suite_passes_against_the_token() {
         assert!(capabilities.supports(alg), "{alg} is advertised");
     }
     #[cfg(feature = "secp256k1")]
-    assert!(capabilities.supports(JwsAlgorithm::ES256K));
+    assert_eq!(capabilities.supports(JwsAlgorithm::ES256K), secp256k1);
     assert!(
         !capabilities.supports(JwsAlgorithm::PS256),
         "RS256 is the RSA algorithm"
@@ -568,20 +576,108 @@ async fn algorithms_can_be_narrowed() {
     wide.delete(&key).await.unwrap();
 }
 
+/// ML-DSA depends on the module: Kryoptic has `CKM_ML_DSA`, SoftHSM2 2.7 and older do not. With
+/// `PKCS11_EXPECT_ML_DSA` set, a module without it fails the test instead of passing it.
+#[cfg(feature = "ml-dsa")]
 #[tokio::test]
-async fn pkcs11_store_does_not_offer_ml_dsa() {
+async fn ml_dsa_keys_sign_when_the_module_has_the_mechanism() {
     let token = token!();
     let _shared = TOKEN.read().await;
     let store = open(&token);
+    let algorithms = [
+        JwsAlgorithm::MlDsa44,
+        JwsAlgorithm::MlDsa65,
+        JwsAlgorithm::MlDsa87,
+    ];
+    if !store.capabilities().supports(JwsAlgorithm::MlDsa65) {
+        assert!(
+            std::env::var_os("PKCS11_EXPECT_ML_DSA").is_none(),
+            "the module signs with ML-DSA"
+        );
+        for alg in algorithms {
+            assert!(matches!(
+                store.generate(KeySpec::new(KeyType::Akp, alg)).await,
+                Err(KeyStoreError::UnsupportedAlgorithm(refused)) if refused == alg
+            ));
+        }
+        return;
+    }
 
-    let result = store
-        .generate(KeySpec::new(KeyType::Akp, JwsAlgorithm::MlDsa65))
-        .await;
+    for alg in algorithms {
+        let label = format!("signs-{alg}");
+        remove(&store, &[&label]).await;
+        let key = store
+            .generate(KeySpec::new(KeyType::Akp, alg).with_label(&label))
+            .await
+            .unwrap();
+        let jwk = store.public_jwk(&key).await.unwrap();
+        assert_eq!((jwk.kty(), jwk.alg()), ("AKP", Some(alg.as_str())));
+        // Longer than the message a remote signer may cap, such as a credential with images.
+        let message = vec![7; 200_000];
+        let signature = store.sign(&key, alg, &message).await.unwrap();
+        DefaultVerifier
+            .verify(alg, &message, &signature, &jwk)
+            .unwrap();
+        store.delete(&key).await.unwrap();
+    }
+}
 
-    assert!(matches!(
-        result,
-        Err(KeyStoreError::UnsupportedAlgorithm(JwsAlgorithm::MlDsa65))
-    ));
+#[tokio::test]
+async fn the_keys_it_signs_with_are_listed() {
+    let token = token!();
+    let _exclusive = TOKEN.write().await;
+    let store = open(&token);
+    remove(&store, &["listed-p256", "listed-ed25519", "not-listed"]).await;
+    for (key_type, alg, label) in [
+        (KeyType::P256, JwsAlgorithm::ES256, "listed-p256"),
+        (KeyType::Ed25519, JwsAlgorithm::EdDSA, "listed-ed25519"),
+    ] {
+        store
+            .generate(KeySpec::new(key_type, alg).with_label(label))
+            .await
+            .unwrap();
+    }
+    let unusable = pkcs11_tool(
+        &token,
+        &[
+            "--keypairgen",
+            "--key-type",
+            "EC:secp384r1",
+            "--label",
+            "not-listed",
+        ],
+    )
+    .is_some();
+
+    let listed = store.keys().await.unwrap();
+    let narrowed = open_with(
+        &token,
+        Pkcs11KeyStoreOptions::new().algorithms([JwsAlgorithm::ES256]),
+    )
+    .keys()
+    .await
+    .unwrap();
+
+    let algorithm = |keys: &[Pkcs11Key], label: &str| {
+        keys.iter()
+            .find(|key| key.id.as_str() == label)
+            .map(|key| key.alg)
+    };
+    assert_eq!(algorithm(&listed, "listed-p256"), Some(JwsAlgorithm::ES256));
+    assert_eq!(
+        algorithm(&listed, "listed-ed25519"),
+        Some(JwsAlgorithm::EdDSA)
+    );
+    assert_eq!(algorithm(&listed, "not-listed"), None);
+    assert_eq!(
+        algorithm(&narrowed, "listed-p256"),
+        Some(JwsAlgorithm::ES256)
+    );
+    assert_eq!(algorithm(&narrowed, "listed-ed25519"), None);
+    remove(&store, &["listed-p256", "listed-ed25519"]).await;
+    if unusable {
+        remove(&store, &["not-listed"]).await;
+    }
 }
 
 #[tokio::test]
