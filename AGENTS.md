@@ -19,6 +19,14 @@
 - Tests are specification vectors (W3C, RFCs, DIF, method specs), never another library's output.
 - No git or path dependencies; `cargo publish --dry-run` must pass on every pull request.
 - `unsafe_code = "forbid"` in `[lints.rust]`, clippy clean with `clippy::pedantic` (each exception an `#[expect]` with a reason), `cargo hack --each-feature` clean.
+- The library doesn't know its consumers: never name a consuming application in code, comments or tests.
+
+## Working on GitHub
+
+- Never merge a pull request or enable auto-merge; a maintainer merges.
+- Update a branch by merging `main` into it. Never rebase or force-push a branch someone else works on.
+- Don't change issues or labels unless asked, or unless a skill the user invoked calls for it.
+- Request a CodeRabbit review only when asked, at most one an hour. Verify each finding, then fix it or reply on its thread with the reason not to.
 
 ## Agent skills
 
