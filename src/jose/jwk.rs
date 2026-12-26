@@ -848,13 +848,20 @@ impl Jwk {
     /// [`JwkError::UnsupportedKeyType`] for any other key, [`JwkError::MissingMember`] when a
     /// required member is absent, [`JwkError::InvalidBase64Url`] for an RSA modulus or exponent
     /// that is not base64url, [`JwkError::InvalidKey`] for an RSA modulus shorter than 2048 bits
-    /// (RFC 7518 §3.3, §3.5) and [`JwkError::DecodingKey`] when `jsonwebtoken` rejects the
-    /// material.
+    /// (RFC 7518 §3.3, §3.5) or an Ed25519 `x` that is not 32 bytes or not a valid point, and
+    /// [`JwkError::DecodingKey`] when `jsonwebtoken` rejects the material.
     pub fn to_decoding_key(&self) -> Result<jsonwebtoken::DecodingKey, JwkError> {
         use jsonwebtoken::DecodingKey;
         let result = match (self.kty.as_str(), self.crv()) {
             ("OKP", Some("Ed25519")) => {
-                DecodingKey::from_ed_components(self.x().ok_or(JwkError::MissingMember("x"))?)
+                let key =
+                    DecodingKey::from_ed_components(self.x().ok_or(JwkError::MissingMember("x"))?);
+                // The `rust_crypto` backend of `jsonwebtoken` slices the key to 32 bytes when it
+                // verifies, and panics on a shorter one.
+                if key.is_ok() {
+                    self.ed25519_verifying_key()?;
+                }
+                key
             }
             ("EC", Some("P-256" | "P-384")) => DecodingKey::from_ec_components(
                 self.x().ok_or(JwkError::MissingMember("x"))?,
