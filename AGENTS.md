@@ -18,6 +18,7 @@
 - JWT/JWS and SD-JWT, plus JWE for encrypted responses as ADR 0009 bounds it. No JSON-LD processing.
 - Tests are specification vectors (W3C, RFCs, DIF, method specs), never another library's output.
 - No git or path dependencies; `cargo publish --dry-run` must pass on every pull request.
+- Bad input and outside failures return an error, never a panic. Outside tests, `unwrap()` is a clippy warning; `expect` is for what only a bug in this crate can break, and its message says why it holds.
 - `unsafe_code = "forbid"` in `[lints.rust]`, clippy clean with `clippy::pedantic` (each exception an `#[expect]` with a reason), `cargo hack --each-feature` clean.
 
 ## Agent skills

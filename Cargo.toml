@@ -130,6 +130,8 @@ must_use_candidate = "allow"
 assert_is_empty = "allow"
 dbg_macro = "warn"
 todo = "warn"
+# Tests are exempt (`allow-unwrap-in-tests` in `clippy.toml`).
+unwrap_used = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 

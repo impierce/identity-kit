@@ -178,19 +178,17 @@ impl SdJwtBuilder {
     ///
     /// # Errors
     ///
-    /// As [`encode`](Self::encode), or [`SdJwtError::Jws`] when signing fails.
+    /// As [`encode`](Self::encode), or [`SdJwtError::Jws`] when signing fails or `header` is
+    /// one this crate does not read back: with `crit` or `b64: false`, say.
     ///
     /// # Panics
     ///
-    /// Never: the payload is a JSON object, and the JWS one this function has just encoded.
+    /// Never: the payload is a JSON object.
     pub async fn sign(self, header: &JwsHeader, signer: &dyn Signer) -> Result<SdJwt, SdJwtError> {
         let encoded = self.encode()?;
         let payload = serde_json::to_vec(&encoded.payload).expect("a JSON object serializes");
         let jwt = encode_compact(header, &payload, signer).await?;
-        Ok(SdJwt::new(
-            crate::vc::Jwt::new(jwt).expect("a freshly encoded JWS decodes"),
-            encoded.disclosures,
-        ))
+        Ok(SdJwt::new(crate::vc::Jwt::new(jwt)?, encoded.disclosures))
     }
 
     /// The SD-JWT in the general JWS JSON Serialization (RFC 9901 §8.3): the payload signed

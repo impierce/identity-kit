@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::error::Error as _;
 
 use identity_kit::claim_path;
-use identity_kit::jose::{DefaultVerifier, Jwk, JwsAlgorithm, JwsHeader};
+use identity_kit::jose::{DefaultVerifier, Jwk, JwsAlgorithm, JwsError, JwsHeader};
 use identity_kit::sd_jwt_vc::{
     ClaimPath, Disclosure, HashAlgorithm, KB_JWT_TYP, KeyBinding, SdJwt, SdJwtBuilder, SdJwtError,
 };
@@ -1007,6 +1007,39 @@ fn builder_reproduces_the_simple_example() {
     assert_eq!(sd_jwt.process().unwrap().payload, claims);
     let reparsed = SdJwt::parse(&sd_jwt.to_string()).unwrap();
     assert_eq!(reparsed, sd_jwt);
+}
+
+/// A header no parser of this crate reads back is an error of `sign`, not a panic: `crit` (RFC 7515
+/// §4.1.11), `b64: false` (RFC 7797) and a registered parameter that is `null`.
+#[test]
+fn builder_refuses_to_sign_under_a_header_that_does_not_read_back() {
+    let sign = |header: &JwsHeader| {
+        SdJwtBuilder::new(address_claims())
+            .sign(header, &Es256Signer::rfc7515_a3())
+            .await_blocking()
+    };
+    let header = || JwsHeader::new(JwsAlgorithm::ES256);
+
+    let mut critical = header();
+    critical.crit = Some(vec!["exp".to_owned()]);
+    assert!(matches!(
+        sign(&critical),
+        Err(SdJwtError::Jws(JwsError::UnsupportedCritical(names))) if names == ["exp"]
+    ));
+
+    let mut unencoded = header();
+    unencoded.additional.insert("b64".to_owned(), json!(false));
+    assert!(matches!(
+        sign(&unencoded),
+        Err(SdJwtError::Jws(JwsError::UnencodedPayload))
+    ));
+
+    let mut null = header();
+    null.additional.insert("typ".to_owned(), Value::Null);
+    assert!(matches!(
+        sign(&null),
+        Err(SdJwtError::Jws(JwsError::InvalidHeader { .. }))
+    ));
 }
 
 #[test]
