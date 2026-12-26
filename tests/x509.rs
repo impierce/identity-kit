@@ -1017,8 +1017,22 @@ YXnwAiEApAdwadmJvWhpwAwQm0zUQDrzH06mMvs6t0yQoLyBp68=
 fn extended_key_usage_must_be_a_list_of_oids() {
     let resolver = X509Resolver::new([der(EKU_ROOT)]).unwrap();
     let leaf = der(EKU_SERVER_AUTH);
-    let now = X509Certificate::from_der(&leaf).unwrap().not_before() + 1;
+    let certificate = X509Certificate::from_der(&leaf).unwrap();
+    // `id-kp-serverAuth` (RFC 5280 §4.2.1.12).
+    assert_eq!(
+        certificate.extended_key_usage().unwrap(),
+        ["1.3.6.1.5.5.7.3.1"]
+    );
+    let now = certificate.not_before() + 1;
     assert!(resolver.validate(&[leaf], now).is_ok());
+
+    let root = X509Certificate::from_der(&der(EKU_ROOT)).unwrap();
+    assert!(root.extended_key_usage().unwrap().is_empty());
+    let malformed = X509Certificate::from_der(&der(EKU_MALFORMED)).unwrap();
+    assert!(matches!(
+        malformed.extended_key_usage(),
+        Err(X509Error::InvalidCertificate { index: 0, .. })
+    ));
 
     let result = resolver.validate(&[der(EKU_MALFORMED)], now);
     assert!(

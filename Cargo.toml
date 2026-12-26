@@ -64,6 +64,9 @@ vc = ["dep:time"]
 status-list = ["vc", "dep:miniz_oxide"]
 # SD-JWT (RFC 9901) and SD-JWT VC (`sd_jwt_vc`), with the Token Status List: `getrandom` for salts.
 sd-jwt = ["vc", "status-list", "dep:getrandom"]
+# Mobile documents of ISO/IEC 18013-5 (`mdoc`), `mso_mdoc` in OpenID4VC, with the issuer's key from
+# its certificate chain: `getrandom` for salts. CBOR and COSE are implemented in the module.
+mdoc = ["vc", "status-list", "x509", "dep:getrandom"]
 # DIF Well Known DID Configuration (`domain_linkage`), over the `vc` module and `did:web`'s `HttpClient`.
 domain-linkage = ["vc", "did-web"]
 # DIF Linked Verifiable Presentation (`linked_vp`), over the `vc` module and `did:web`'s `HttpClient`.

@@ -29,7 +29,7 @@ cargo deny check
 cargo semver-checks --package identity-kit --all-features --baseline-rev main
 ```
 
-The lower layer (`did`, `jose`, `keys`, `identity`, `resolver`, `methods`) never imports the upper layer (`vc`, `sd_jwt_vc`, `domain_linkage`, `linked_vp`).
+The lower layer (`did`, `jose`, `keys`, `identity`, `resolver`, `methods`) never imports the upper layer (`vc`, `sd_jwt_vc`, `mdoc`, `domain_linkage`, `linked_vp`).
 CI proves it by building with `--no-default-features --features did-key,software`, which leaves the upper modules out, and by checking that `cargo tree` in that configuration lists neither `time` nor `miniz_oxide`, the upper layer's own dependencies, nor `sd-jwt-payload`, an SD-JWT library the lower layer must never grow.
 
 CI also measures test coverage and reports it on the pull request via [Codecov](https://codecov.io/gh/impierce/identity-kit).

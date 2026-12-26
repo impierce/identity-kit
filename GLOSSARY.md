@@ -147,6 +147,20 @@ An SD-JWT whose payload follows the SD-JWT VC profile, typed `dc+sd-jwt` and nam
 **Type metadata**:
 The document a `vct` refers to, describing a credential type's claims, display and integrity.
 
+**mdoc**:
+A mobile document of ISO/IEC 18013-5: elements in namespaces under a document type, encoded in CBOR, whose digests the issuer signs. The credential format `mso_mdoc` of OpenID4VC.
+_Avoid_: mDL for any mdoc (an mDL is the mdoc of a driving licence)
+
+**Mobile Security Object**:
+What the issuer of an mdoc signs: the digests of the elements, the device key, the document type and the validity.
+
+**Device key**:
+The key an mdoc is bound to. The holder presents the mdoc by signing the session transcript with it.
+_Avoid_: Key binding (the term for SD-JWT)
+
+**Session transcript**:
+What identifies the exchange an mdoc is presented in, so that a presentation cannot be replayed in another. The protocol defines its content.
+
 ### Status
 
 **Credential status**:
@@ -174,7 +188,7 @@ A verifiable presentation a DID document advertises through a `LinkedVerifiableP
 The modules `did`, `jose`, `keys`, `identity`, `resolver` and `methods`: identifiers, keys and signing, which never import the upper layer.
 
 **Upper layer**:
-The feature-gated modules `vc`, `sd_jwt_vc`, `status_list`, `domain_linkage` and `linked_vp`: credentials and what builds on them.
+The feature-gated modules `vc`, `sd_jwt_vc`, `mdoc`, `status_list`, `domain_linkage` and `linked_vp`: credentials and what builds on them.
 
 **Extension point**:
 A trait this crate defines for consumers to implement, such as `DidResolver`, `KeyStore`, `KeyResolver` or `StatusCheck`, never a closed enum.

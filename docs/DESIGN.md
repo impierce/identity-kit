@@ -11,17 +11,18 @@ implemented; [`FEATURES.md`](FEATURES.md) tracks the status of each feature and 
 ## Principles
 
 1. **One crate, two layers, hard boundary.** Lower layer: `did`, `jose`, `keys`, `identity`,
-   `resolver`, `methods`. Upper layer: `vc`, `sd_jwt_vc`, `status_list`, `domain_linkage`,
+   `resolver`, `methods`. Upper layer: `vc`, `sd_jwt_vc`, `mdoc`, `status_list`, `domain_linkage`,
    `linked_vp`. Lower modules never import upper ones. The upper modules are feature-gated so CI can prove the boundary
    (see Conformance).
 2. **Traits, not enums, for extension points.** A DID method implements `DidResolver` and/or
    `DidProducer` and declares `MethodCapabilities`. A key backend implements `KeyStore` and declares
    `KeyStoreCapabilities`. Adding either is a new module behind a feature plus registration; no
    `match` over a closed enum anywhere in the library.
-3. **JWT/JWS and SD-JWT, and JWE for encrypted responses.** No JSON-LD processing, no Data
+3. **JWT/JWS and SD-JWT, JWE for encrypted responses, and mdoc.** No JSON-LD processing, no Data
    Integrity proofs. `@context` is carried as data. A JWS is compact, or in the JWS JSON
    Serialization where one payload needs several signatures (ADR 0014). JWE is what HAIP requires of an encrypted
-   response and no more: ECDH-ES on P-256 with AES-GCM, compact serialization (ADR 0009).
+   response and no more: ECDH-ES on P-256 with AES-GCM, compact serialization (ADR 0009). CBOR and
+   COSE are what an mdoc needs and no more (ADR 0016).
 4. **The key store is shaped by remote signers.** Opaque key ids, one algorithm per key, optional
    key generation, declared algorithm support, JWS-ready signatures. A KMS or HSM is the design
    target; in-memory and file-based software keys are the development backends. The crate ships
@@ -33,7 +34,8 @@ implemented; [`FEATURES.md`](FEATURES.md) tracks the status of each feature and 
 6. **Publishable from day one.** No git or path dependencies. `cargo publish --dry-run` runs on
    every PR. Small, maintained building blocks only: RustCrypto (`ed25519-dalek`, `p256`, `k256`,
    `rsa`, `sha2`), `jsonwebtoken`, `multibase`, `unsigned-varint`, `url`, `serde_json`, `indexmap`,
-   `miniz_oxide`, `getrandom`, `cryptoki`. SD-JWT itself is implemented in this crate (ADR 0005).
+   `miniz_oxide`, `getrandom`, `cryptoki`. SD-JWT itself is implemented in this crate (ADR 0005), and so is
+   mdoc with its CBOR and COSE (ADR 0016).
 7. **Developer experience.** A `prelude` per layer (`prelude` for the lower layer,
    `prelude::credentials` for the upper); docs.rs built with `all-features` and `doc_cfg`;
    `unsafe_code = "forbid"` in the `[lints.rust]` of every package (the crate, `fuzz/` and
@@ -59,6 +61,7 @@ identity-kit/
 │       ├── methods/           # key, jwk, web
 │       ├── vc/                # [vc] Jwt, Credential, Presentation, CredentialV2, EnvelopedVc, ClaimPath, validation
 │       ├── sd_jwt_vc/         # [sd-jwt] SD-JWT (RFC 9901), SD-JWT VC, type metadata, validator
+│       ├── mdoc/             # [mdoc] ISO/IEC 18013-5 mobile documents: CBOR, COSE_Sign1, builder, device response, validator
 │       ├── status_list/       # [status-list] Token Status List: status claim, list, token, StatusListCheck
 │       ├── domain_linkage/    # [domain-linkage] DID configuration resource builder and validator
 │       └── linked_vp/         # [linked-vp] linked presentation services, builder, fetcher and validator
@@ -85,6 +88,7 @@ All additive. CI runs `cargo hack --each-feature` and the no-default-features bu
 | `vc`                 | on      | `time` (`formatting`, `parsing`, `std` only) behind `vc::Timestamp`; W3C VC/VP JWT profile and validators |
 | `status-list`        | on      | `miniz_oxide` (the compressed list); the Token Status List for JWT and SD-JWT credentials; implies `vc` |
 | `sd-jwt`             | on      | `getrandom` (salts); implies `vc` and `status-list`           |
+| `mdoc`               | off     | `getrandom` (salts); implies `vc`, `status-list` and `x509`   |
 | `domain-linkage`     | on      | implies `vc` and `did-web` (for `HttpClient`)                 |
 | `linked-vp`          | on      | implies `vc` and `did-web` (for `HttpClient`)                 |
 | `jwks`               | off     | implies `did-web` (for `HttpClient`); `JwksResolver` over JWT VC issuer metadata |
@@ -470,6 +474,14 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   `SignatureResult` per signature, ADR 0014). `JwtPresentationValidator::validate_v2` unwraps `vc+sd-jwt` envelopes
   next to `vc+jwt` ones (`PresentedCredentialV2`), with key binding required per
   `PresentationValidationOptions` and its `KeyBindingPolicy`.
+- `mdoc` (`mdoc`): ISO/IEC 18013-5 implemented in the crate with the CBOR and COSE it needs (ADR
+  0016): `cbor::Value`; `IssuerSigned` (parse, `select` for presentation, `to_json`) with its
+  `MobileSecurityObject`, `MdocBuilder` issuing one under the certificate chain of a `Signer`;
+  `DeviceResponse` of `Document`s, `Document::sign` with the device key over a `SessionTranscript`,
+  which the protocol defines; `MdocValidator` over `KeyResolver` + `JwsVerifier` (`validate` what
+  the issuer signed: certificate chain and extended key usage, signature, document type, digests,
+  validity, the `vc` `StatusCheck` for `status`; `validate_presentation` the device signature and
+  key authorizations too). `deviceMac` is refused.
 - `status_list` (`status-list`): the IETF Token Status List (draft 21), which the draft defines for
   any JWT (§6.1), so it serves JWT and SD-JWT credentials alike and needs no SD-JWT code:
   `Status`/`StatusListRef`/`StatusMechanism` for the `status` claim, `StatusType`, `StatusList`
@@ -517,6 +529,7 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
 - Key stores: `keys::testsuite` against every backend; PKCS#11 against SoftHSM2 in CI.
 - Credentials: DIF DID configuration and Linked Verifiable Presentation examples; SD-JWT VC draft examples; the `openid4vc` test suite
   once ported.
+- mdoc: RFC 8949 Appendix A and F; the `DeviceResponse` of ISO/IEC 18013-5 Annex D.
 - Determinism: same inputs produce byte-identical documents and configuration resources.
 - Layer boundary: `cargo build --no-default-features --features did-key,software` must succeed and
   `cargo tree` in that configuration must not list `time`, `miniz_oxide` or `sd-jwt-payload`.
@@ -527,7 +540,8 @@ pub struct JwtValidationOptions { algorithms, typ, issuer, audience, role, issue
   or on a test file for the lints its specification vectors trip, never a bare `allow`.
   `clippy.toml` lists the names `doc_markdown` takes for code but are not (`EdDSA`, `SIOPv2`, …).
 - Fuzzing: `cargo-fuzz` targets in `fuzz/` over every parser (DID syntax and documents, the DID
-  methods, JOSE, JWE, VC JWTs, SD-JWT and its builder, SD-JWT VC metadata, linked presentations),
+  methods, JOSE, JWE, VC JWTs, SD-JWT and its builder, SD-JWT VC metadata, linked presentations,
+  mdoc),
   seeded from the specification vectors (`fuzz/seeds/`, one named file per example; the
   generated corpus is cached in CI, not committed), asserting no panics and serialization round
   trips; a minute per target on pull requests, ten minutes nightly. `fuzz/README.md` is the

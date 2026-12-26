@@ -4,10 +4,10 @@
 //! keys and signatures ([`jose`]), key stores ([`keys`]), the signing party ([`identity`]), DID
 //! resolution and dereferencing ([`resolver`]) and the `did:key`, `did:jwk` and `did:web`
 //! methods ([`methods`]). The upper layer builds JWT-based verifiable credentials and
-//! presentations on top of it ([`vc`]), SD-JWT verifiable credentials ([`sd_jwt_vc`]), the IETF
-//! Token Status List ([`status_list`]), the DIF Well Known DID Configuration
-//! ([`domain_linkage`]) and DIF Linked Verifiable Presentations ([`linked_vp`]), and never leaks
-//! back into the lower layer. [`prelude`] gathers the common types of the lower layer,
+//! presentations on top of it ([`vc`]), SD-JWT verifiable credentials ([`sd_jwt_vc`]), ISO/IEC
+//! 18013-5 mobile documents ([`mdoc`]), the IETF Token Status List ([`status_list`]), the DIF
+//! Well Known DID Configuration ([`domain_linkage`]) and DIF Linked Verifiable Presentations
+//! ([`linked_vp`]), and never leaks back into the lower layer. [`prelude`] gathers the common types of the lower layer,
 //! [`prelude::credentials`] those of the upper layer.
 //!
 //! # Cargo features
@@ -40,6 +40,9 @@ pub mod keys;
 #[cfg(feature = "linked-vp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "linked-vp")))]
 pub mod linked_vp;
+#[cfg(feature = "mdoc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mdoc")))]
+pub mod mdoc;
 #[cfg(any(feature = "did-key", feature = "did-jwk", feature = "did-web"))]
 #[cfg_attr(
     docsrs,

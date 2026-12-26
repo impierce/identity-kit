@@ -1,6 +1,6 @@
 //! The specification vectors the tests of this crate run against (feature `test-vectors`), so
 //! that a crate building on this one can test against the same examples: RFC 9901 (SD-JWT),
-//! SD-JWT VC, the Token Status List, VC-JOSE-COSE presentations, the DIF Well Known DID
+//! SD-JWT VC, ISO/IEC 18013-5 (mdoc), the Token Status List, VC-JOSE-COSE presentations, the DIF Well Known DID
 //! Configuration and DIF Linked Verifiable Presentation.
 //!
 //! Every constant is the specification's example, equal in value to the published one with the
@@ -167,6 +167,15 @@ pub mod sd_jwt {
             /// The claims the verifier obtains from the presentation.
             VERIFIED = "sd_jwt/w3c_vcdm/verified.json";
         }
+    }
+}
+
+/// ISO/IEC 18013-5 Annex D: the worked example of a mobile driving licence.
+pub mod mdoc {
+    vectors! {
+        /// The `DeviceResponse` in hexadecimal: one `org.iso.18013.5.1.mDL` with six elements,
+        /// valid from 2020-10-01 to 2021-10-01, the device authenticated with a `deviceMac`.
+        DEVICE_RESPONSE = "mdoc/device_response.hex";
     }
 }
 

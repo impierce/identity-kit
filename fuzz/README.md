@@ -25,6 +25,7 @@ One file per target in [`fuzz_targets/`](fuzz_targets/); the doc comment at the 
 | `sd_jwt_roundtrip`   | `SdJwtBuilder`: arbitrary claims concealed along arbitrary paths process back to the same claims          | structured, derived from the bytes with `arbitrary`          |
 | `sd_jwt_vc_metadata` | type metadata, integrity metadata, status lists, claim paths, DID configuration resources                 | a JSON document, a status list token or an integrity string  |
 | `x509`               | `X509Certificate` reading, `X509Resolver` trust anchors and chain validation under ECDSA and ML-DSA roots: a key only for a chain that validates, and then the leaf's own | a DER certificate                                            |
+| `mdoc`               | `cbor::Value`, `IssuerSigned`, `DeviceResponse`, `SessionTranscript`: what parses is written back to something that parses the same; `select`, `to_json` | CBOR |
 
 ## Layout
 
