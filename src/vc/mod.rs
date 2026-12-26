@@ -94,6 +94,7 @@ pub mod validation;
 /// as [`CredentialV2`] (VC-JOSE-COSE) or as SD-JWT VCs (`sd_jwt_vc`) instead. Domain linkage
 /// keeps it, as `domain_linkage::Credential`, which is the same type without the deprecation.
 #[deprecated(
+    since = "0.6.0",
     note = "the VCDM 1.1 JWT profile is deprecated: use `CredentialV2` or `sd_jwt_vc`; domain linkage keeps it as `domain_linkage::Credential`"
 )]
 pub type Credential = credential::Credential;
@@ -111,6 +112,9 @@ pub use timestamp::{Timestamp, TimestampError};
 /// A VCDM 1.1 verifiable presentation, for the JWT profile of VCDM 1.1 §6.3.1.
 ///
 /// Deprecated: present credentials as a [`PresentationV2`] (VC-JOSE-COSE) instead.
-#[deprecated(note = "the VCDM 1.1 JWT profile is deprecated: use `PresentationV2`")]
+#[deprecated(
+    since = "0.6.0",
+    note = "the VCDM 1.1 JWT profile is deprecated: use `PresentationV2`"
+)]
 pub type Presentation = presentation::Presentation;
 pub use v2::{CredentialV2, EnvelopedVc, EnvelopedVp, PresentationV2};

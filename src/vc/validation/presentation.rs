@@ -217,7 +217,10 @@ impl<R: KeyResolver, V: JwsVerifier> JwtPresentationValidator<R, V> {
     /// A [`PresentationValidationError`] naming what failed: the presentation (in which case
     /// no credential was validated), or the credentials that failed, all of them under
     /// [`FailFast::AllErrors`].
-    #[deprecated(note = "the VCDM 1.1 JWT profile is deprecated: use `validate_v2`")]
+    #[deprecated(
+        since = "0.6.0",
+        note = "the VCDM 1.1 JWT profile is deprecated: use `validate_v2`"
+    )]
     pub async fn validate(
         &self,
         jwt: &Jwt,
@@ -521,7 +524,10 @@ impl<R: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for JwtPresentat
 /// or [`ValidationError::Credential`] when the token or one of its credentials does not decode,
 /// and [`ValidationError::SdJwtPayload`] when one of them is the issuer-signed JWT of an
 /// SD-JWT.
-#[deprecated(note = "the VCDM 1.1 JWT profile is deprecated: use `decode_presentation_v2`")]
+#[deprecated(
+    since = "0.6.0",
+    note = "the VCDM 1.1 JWT profile is deprecated: use `decode_presentation_v2`"
+)]
 pub fn decode_presentation(jwt: &Jwt) -> Result<DecodedPresentation, ValidationError> {
     let jws = jwt.decode()?;
     check_typ(jws.header(), "JWT", &NO_TYP)?;
