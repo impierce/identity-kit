@@ -161,6 +161,8 @@ jobs:
       - run: cargo test --no-default-features --features vc,did-key,did-jwk --locked --test vc_validation
       # X.509 in the lower layer alone: chains validate without the credential modules.
       - run: cargo test --no-default-features --features x509 --locked --test x509
+      # mdoc without the JWT-based formats and the DID methods.
+      - run: cargo test --no-default-features --features mdoc --locked --test mdoc
       # JWE in the lower layer alone: encrypted responses without the credential modules.
       - run: cargo test --no-default-features --features jwe --locked --test jwe
       # Key stores without `ml-dsa`: an `AKP` key is refused, to generate and to import.

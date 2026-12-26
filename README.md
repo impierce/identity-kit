@@ -29,6 +29,7 @@ Add it to a project with `cargo add identity-kit`. The API reference is on [docs
 - ✅ `did:key`, `did:jwk` and `did:web` methods, with a hardened HTTPS client for `did:web`
 - ✅ Verifiable credentials and presentations as JWTs: [VCDM 2.0](https://www.w3.org/TR/vc-data-model-2.0/) with [VC-JOSE-COSE](https://www.w3.org/TR/vc-jose-cose/) envelopes, the [VCDM 1.1](https://www.w3.org/TR/vc-data-model-1.1/) JWT profile (deprecated outside domain linkage), and validators over any DID method
 - ✅ SD-JWT (RFC 9901), SD-JWT VC and VCDM 2.0 credentials secured with SD-JWT (`vc+sd-jwt`): issuing with selective disclosure, presenting with key binding, validating over any DID method, and type metadata
+- ✅ Mobile documents (mdoc, ISO/IEC 18013-5), the format `mso_mdoc` of OpenID4VC: issuing, presenting selected elements signed with the device key, and validating against your trust anchors
 - ✅ The IETF Token Status List for JWT and SD-JWT credentials alike: issuing and signing status lists, and checking the `status` claim
 - ✅ DIF Well Known DID Configuration: the DID configuration resource, its domain linkage credentials and their validation against an origin
 - ✅ DIF Linked Verifiable Presentation: `LinkedVerifiablePresentation` services, presentations signed for publishing, and fetching and validating what a DID document links
@@ -56,6 +57,7 @@ All features are additive; the lower layer (`did`, `jose`, `keys`, `identity`, `
 | `vc`             |   ✅    | Verifiable credentials and presentations as JWTs (`vc`); pulls in `time`                  |
 | `status-list`    |   ✅    | The IETF Token Status List for JWT and SD-JWT credentials (`status_list`); implies `vc`, pulls in `miniz_oxide` |
 | `sd-jwt`         |   ✅    | SD-JWT, SD-JWT VC and `vc+sd-jwt` credentials (`sd_jwt_vc`); implies `vc` and `status-list` |
+| `mdoc`           |         | Mobile documents of ISO/IEC 18013-5 (`mdoc`); implies `vc`, `status-list` and `x509`      |
 | `domain-linkage` |   ✅    | DIF Well Known DID Configuration (`domain_linkage`); implies `vc` and `did-web`          |
 | `linked-vp`      |   ✅    | DIF Linked Verifiable Presentation (`linked_vp`); implies `vc` and `did-web`             |
 | `jwks`           |         | `resolver::JwksResolver`: the keys of an HTTPS issuer from its JWT VC issuer metadata; implies `did-web` |

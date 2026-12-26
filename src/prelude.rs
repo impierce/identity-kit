@@ -92,6 +92,12 @@ pub mod credentials {
         LinkedPresentationReport, LinkedVpClient, LinkedVpError, LinkedVpService,
         LinkedVpValidationOptions, LinkedVpValidator,
     };
+    #[cfg(feature = "mdoc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mdoc")))]
+    pub use crate::mdoc::{
+        DeviceResponse, IssuerSigned, MdocBuilder, MdocError, MdocValidationError,
+        MdocValidationOptions, MdocValidator, SessionTranscript, ValidityInfo,
+    };
     #[cfg(feature = "sd-jwt")]
     #[cfg_attr(docsrs, doc(cfg(feature = "sd-jwt")))]
     pub use crate::sd_jwt_vc::{

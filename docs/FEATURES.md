@@ -85,6 +85,7 @@ additive; see [`DESIGN.md`](DESIGN.md#features) for what each one pulls in.
 | `X509Resolver::with_pinned` and `with_pinned_pem`: end-entity certificates the application trusts for themselves, beside its trust anchors or without any; a chain whose leaf is one, octet for octet, validates without a path to a trust anchor and although self-signed, within the leaf's validity period; a CA certificate, a `keyUsage` that does not sign tokens or an unsupported key refused as a pin; scope per resolver, held to one Issuer through `IssuerPolicy` ([ADR 0015](adr/0015-pinned-end-entity-certificates.md)) |   ✅   | `x509`        | [OID4VP §5.9.3][oid4vp], [RFC 5280 §6.1.1][rfc5280], [HAIP §5][haip] | [#197](https://github.com/impierce/identity-kit/issues/197) |
 | ML-DSA-44, ML-DSA-65 and ML-DSA-87 certificates in an `x5c` chain: the leaf's key as an `AKP` JWK, certificates signed with pure ML-DSA and verified with the `ml-dsa` crate behind `rustls-webpki`, paths mixing ML-DSA with other algorithms; parameters absent, no HashML-DSA, no key usage for encryption or key establishment ([ADR 0013](adr/0013-ml-dsa-certificates-in-x509-chains.md)) |   ✅   | `x509`, `ml-dsa` | [RFC 9881 §2 to §5, §8.3][rfc9881], [RFC 9964][rfc9964] |  |
 | `X509Certificate`: subject, Subject Alternative Names, validity, key identifiers, SHA-256 thumbprint and public key of a certificate; `binds` an `iss` through a Subject Alternative Name; `same_subject`: an equal subject name, or the same Subject Alternative Names for an empty one, from one issuer name |   ✅   | `x509`        | [RFC 5280 §4][rfc5280], [SD-JWT VC §3.5][sd-jwt-vc] | [#164](https://github.com/impierce/identity-kit/issues/164) |
+| `X509Certificate::extended_key_usage`: the key purposes of a certificate | ✅ | `x509` | [RFC 5280 §4.2.1.12][rfc5280] | [#234](https://github.com/impierce/identity-kit/issues/234) |
 | `X509Certificate::chain_matches_authority_key_identifiers`: whether an `x5c` chain matches an `aki` trusted authorities query, an Authority Key Identifier of any of its certificates equal to one of the query's values; the chain read, not validated |   ✅   | `x509`        | [OID4VP §6.1.1.1][oid4vp], [RFC 5280 §4.2.1.1][rfc5280], [HAIP §5][haip] | [#177](https://github.com/impierce/identity-kit/issues/177) |
 | `KeyReference::candidates`: every reference a token carries, the verifier's resolvers choosing the mechanism; `KeyResolver::resolve_key_at` with the validation time; `KeyResolver::resolve_key_and_path_at`, the key with the CA names and trust anchor its chain validated along (`ResolvedKey`, `IssuerPath`) |   ✅   |               | [SD-JWT VC §3.5][sd-jwt-vc]      | [#164](https://github.com/impierce/identity-kit/issues/164) |
 | `PolicyKeyResolver` and `IssuerKeyPolicy`: each Issuer held to the key resolution mechanisms and trust anchors the verifier allows, the token's `iss` reaching the resolver through `KeyResolver::resolve_key_for` (`KeyRequest`), a refused reference passed over (`KeyResolutionError::Refused`); `IssuerPolicy`: an HTTPS Issuer held to its key set or to chains under its own anchors, a DID Issuer to its document, a token without `iss` placed by its leaf certificate, holder keys and unlisted Issuers by resolvers of their own ([ADR 0010](adr/0010-issuer-key-policy.md)) |   ✅   |               | [SD-JWT VC §3.5][sd-jwt-vc]      | [#175](https://github.com/impierce/identity-kit/issues/175) |
@@ -133,6 +134,16 @@ additive; see [`DESIGN.md`](DESIGN.md#features) for what each one pulls in.
 | `SdJwtJson`: the SD-JWT in the JWS JSON Serialization, `disclosures` and `kb_jwt` in the first unprotected header, `sd_hash` over the first signature, `select`/`disclose`/`sign_key_binding`, to and from the compact serialization, `remove_signature`; `disclosures` and `kb_jwt` outside the first unprotected header refused, `disclosures` always written; `sign_json` on `SdJwtBuilder`, `SdJwtVcBuilder` and `SdJwtCredentialV2Builder` for one credential signed in several algorithms, ES256 and ML-DSA-65 say, refusing headers a validator refuses before anything is signed (of several signers in `SdJwtBuilder`, whose single signer may leave its key unnamed as in the compact form) ([ADR 0014](adr/0014-jws-json-serialization-with-several-signatures.md)) | ✅ | `sd-jwt` | [RFC 9901 §8][rfc9901], [RFC 9964][rfc9964] | |
 | `SdJwtCredentialValidator::validate_json` and `validate_json_v2`: every signature in an accepted algorithm validated as that of a compact SD-JWT, signatures in other algorithms ignored without a key lookup (with a list, an unknown algorithm too; without one, a signature in an unknown algorithm counts and fails), except the only signature, refused as that of a compact SD-JWT (`DisallowedAlgorithm`, or `UnsupportedAlgorithm` for an unknown algorithm), at least one counting; `SdJwtValidationOptions::required_algorithms` for the algorithms a signature must be there in (`MissingSignature`), compact SD-JWTs included; no two counting signatures by one key (`RepeatedKey`), certificates of one subject from one CA, along the same CA names to one trust anchor, without `iss` (`CertificateSubjectMismatch`); keys resolved up to the first failure; a `SignatureResult` per signature (`ValidatedSdJwtVc::signatures`, `SdJwtValidationError::Signatures`) ([ADR 0014](adr/0014-jws-json-serialization-with-several-signatures.md)) | ✅ | `sd-jwt` | [RFC 9901 §8.4][rfc9901], [RFC 8725 §3.1][rfc8725] | |
 | `KeyBindingPolicy::WhenCnf`: key binding required of every credential with `cnf`, alone or enveloped in a presentation, for a Verifier; `WhenRequested`, the default, for a Holder | ✅ | `sd-jwt` | [RFC 9901 §7.3][rfc9901], [HAIP §6.1.1.1][haip] | [#176](https://github.com/impierce/identity-kit/issues/176) |
+
+### `mdoc`: mobile documents
+
+| Feature | Status | Cargo feature | Specification | Issue |
+| ------- | :----: | ------------- | ------------- | ----- |
+| `mdoc::cbor`: CBOR data items, a repeated map key and deep nesting refused, `to_json` | ✅ | `mdoc` | [RFC 8949][rfc8949] | [#234](https://github.com/impierce/identity-kit/issues/234) |
+| `IssuerSigned`, `MobileSecurityObject`: parse, `select` elements to disclose, base64url as OpenID4VCI has it | ✅ | `mdoc` | [ISO/IEC 18013-5 §9.1.2][iso18013-5] | [#234](https://github.com/impierce/identity-kit/issues/234) |
+| `MdocBuilder`: issue under the certificate chain of a `Signer`, SHA-256, SHA-384 or SHA-512 digests, key authorizations, `status` | ✅ | `mdoc` | [ISO/IEC 18013-5 §9.1.2][iso18013-5] | [#234](https://github.com/impierce/identity-kit/issues/234) |
+| `DeviceResponse`, `Document::sign`: present with a `deviceSignature` over a `SessionTranscript` | ✅ | `mdoc` | [ISO/IEC 18013-5 §9.1.3][iso18013-5], [OID4VP Appendix B.2][oid4vp] | [#234](https://github.com/impierce/identity-kit/issues/234) |
+| `MdocValidator`: certificate chain through `KeyResolver` with the extended key usage of the document type, issuer signature, digests, validity, `StatusCheck`, device signature and key authorizations; `deviceMac` refused | ✅ | `mdoc` | [ISO/IEC 18013-5 §9.3.1][iso18013-5], [HAIP][haip] | [#234](https://github.com/impierce/identity-kit/issues/234) |
 
 ### `status_list`: Token Status List
 
@@ -220,6 +231,9 @@ Decided in [`DESIGN.md`](DESIGN.md#principles); each would need an ADR to revisi
 | [RFC 9068: JWT access tokens][rfc9068]       | IETF        | `resolver` (`JwtValidator`)               |
 | [RFC 8785: JSON Canonicalization Scheme][rfc8785] | IETF   | `methods::jwk`                            |
 | [RFC 8812: secp256k1 in JOSE][rfc8812]       | IETF        | `jose` (`secp256k1`)                      |
+| [ISO/IEC 18013-5: mobile driving licence][iso18013-5] | ISO/IEC | `mdoc`                               |
+| [RFC 8949: CBOR][rfc8949]                    | IETF        | `mdoc`                                    |
+| [RFC 9052: COSE][rfc9052], [RFC 9360: X.509 in COSE][rfc9360] | IETF | `mdoc`                 |
 | [RFC 9901: SD-JWT][rfc9901]                  | IETF        | `sd_jwt_vc`                               |
 | [RFC 9964: ML-DSA in JOSE][rfc9964]          | IETF        | `jose` (`ml-dsa`), `keys`                 |
 | [FIPS 204: ML-DSA][fips204]                  | NIST        | `jose` (`ml-dsa`), `keys`                 |
@@ -253,6 +267,10 @@ Decided in [`DESIGN.md`](DESIGN.md#principles); each would need an ADR to revisi
 [rfc8037]: https://www.rfc-editor.org/rfc/rfc8037
 [rfc8785]: https://www.rfc-editor.org/rfc/rfc8785
 [rfc8812]: https://www.rfc-editor.org/rfc/rfc8812
+[iso18013-5]: https://www.iso.org/standard/69084.html
+[rfc8949]: https://www.rfc-editor.org/rfc/rfc8949
+[rfc9052]: https://www.rfc-editor.org/rfc/rfc9052
+[rfc9360]: https://www.rfc-editor.org/rfc/rfc9360
 [rfc9901]: https://www.rfc-editor.org/rfc/rfc9901
 [rfc9964]: https://www.rfc-editor.org/rfc/rfc9964
 [fips204]: https://csrc.nist.gov/pubs/fips/204/final

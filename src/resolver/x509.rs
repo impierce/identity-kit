@@ -19,7 +19,8 @@ use x509_cert::der::oid::AssociatedOid as _;
 use x509_cert::der::{Decode as _, Encode as _, Reader as _, Tag};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
-    AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAltName, SubjectKeyIdentifier,
+    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName,
+    SubjectKeyIdentifier,
 };
 use x509_cert::spki::SubjectPublicKeyInfoRef;
 
@@ -968,6 +969,30 @@ impl X509Certificate {
     /// `aki` trusted authorities query of OID4VP §6.1.1.1 compares, base64url-encoded.
     pub fn authority_key_identifier(&self) -> Option<&[u8]> {
         self.authority_key_identifier.as_deref()
+    }
+
+    /// The key purposes of the Extended Key Usage extension, as object identifiers in dotted
+    /// decimal notation; empty without the extension.
+    ///
+    /// [`X509Resolver`] accepts a certificate whatever they are. A credential format that
+    /// reserves one for its issuers, as ISO/IEC 18013-5 does, checks it itself.
+    ///
+    /// # Errors
+    ///
+    /// [`X509Error::InvalidCertificate`], with index 0, when the extension is not a list of
+    /// object identifiers or occurs twice.
+    pub fn extended_key_usage(&self) -> Result<Vec<String>, X509Error> {
+        let purposes = Certificate::from_der(&self.der).and_then(|certificate| {
+            let extension = certificate
+                .tbs_certificate()
+                .get_extension::<ExtendedKeyUsage>()?;
+            Ok(
+                extension.map_or_else(Vec::new, |(_, ExtendedKeyUsage(purposes))| {
+                    purposes.iter().map(ToString::to_string).collect()
+                }),
+            )
+        });
+        purposes.map_err(|e| X509Error::invalid_certificate(0, e))
     }
 
     /// The SHA-256 hash of the DER encoding, base64url-encoded: the `x5t#S256` of RFC 7515

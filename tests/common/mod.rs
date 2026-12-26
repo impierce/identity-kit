@@ -1,11 +1,13 @@
 //! Keys and signers shared by the integration tests: the RFC 8037 Appendix A.1 Ed25519 key and
 //! the RFC 7515 Appendix A.3 P-256 key, behind `Signer`; the parties and resolvers built on them
-//! ([`fixtures`]); an `HttpClient` serving fixed responses ([`http`]); and doubles recording the
-//! validation time they are handed ([`time`]).
+//! ([`fixtures`]); X.509 certificates for the keys ([`certificates`]); an `HttpClient` serving
+//! fixed responses ([`http`]); and doubles recording the validation time they are handed
+//! ([`time`]).
 //!
 //! Each test binary uses part of this module only.
 #![allow(dead_code)]
 
+pub(crate) mod certificates;
 pub(crate) mod fixtures;
 #[cfg(feature = "did-web")]
 pub(crate) mod http;
