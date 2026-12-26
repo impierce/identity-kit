@@ -817,6 +817,21 @@ fn decoding_keys_are_built_for_supported_types() {
     assert!(error.to_string().ends_with(&source.to_string()));
 }
 
+/// RFC 8037 §2 and RFC 8032 §5.1.5: an Ed25519 public key is 32 octets. `jsonwebtoken`'s
+/// `rust_crypto` backend panics when it verifies with a shorter one, so no decoding key is built.
+#[test]
+fn decoding_keys_are_not_built_for_ed25519_keys_of_another_length() {
+    for len in [0, 1, 31, 33, 64] {
+        let x = URL_SAFE_NO_PAD.encode(vec![2; len]);
+        let jwk: Jwk =
+            serde_json::from_value(json!({ "kty": "OKP", "crv": "Ed25519", "x": x })).unwrap();
+        assert!(matches!(
+            jwk.to_decoding_key(),
+            Err(JwkError::InvalidKey { key: "Ed25519", .. })
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------------------------
