@@ -43,7 +43,11 @@ impl DigestAlgorithm {
             .ok_or_else(|| MdocError::UnsupportedDigestAlgorithm(name.to_owned()))
     }
 
-    pub(super) fn digest(self, data: &[u8]) -> Vec<u8> {
+    /// The digest of `data`.
+    ///
+    /// Protocols that carry mdocs need one too: the `Handover` of OpenID4VP 1.0 Appendix B.2.6
+    /// is a SHA-256 digest.
+    pub fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::Sha256 => Sha256::digest(data).to_vec(),
             Self::Sha384 => Sha384::digest(data).to_vec(),
