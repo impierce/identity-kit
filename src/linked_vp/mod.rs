@@ -296,6 +296,7 @@ fn invalid_url(service: &Service, uri: &Uri, error: url::ParseError) -> LinkedPr
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[deprecated(
+    since = "0.6.0",
     note = "the VCDM 1.1 JWT profile is deprecated: publish with `LinkedPresentationV2Builder`"
 )]
 pub struct LinkedPresentationBuilder {
@@ -749,7 +750,10 @@ impl LinkedVpValidationOptions {
 /// its `verifiableCredential` decoded on its own.
 #[derive(Debug)]
 #[non_exhaustive]
-#[deprecated(note = "the VCDM 1.1 JWT profile is deprecated: use `DecodedLinkedPresentationV2`")]
+#[deprecated(
+    since = "0.6.0",
+    note = "the VCDM 1.1 JWT profile is deprecated: use `DecodedLinkedPresentationV2`"
+)]
 pub struct DecodedLinkedPresentation {
     /// The JWS header.
     pub header: JwsHeader,
@@ -784,6 +788,7 @@ impl DecodedLinkedPresentation {
 /// As [`decode_presentation`](crate::vc::validation::decode_presentation), for the
 /// presentation alone.
 #[deprecated(
+    since = "0.6.0",
     note = "the VCDM 1.1 JWT profile is deprecated: use `decode_v2`, or `LinkedVpValidator::validate_any` to read either form"
 )]
 #[expect(deprecated, reason = "builds the deprecated VCDM 1.1 result")]
@@ -957,6 +962,7 @@ impl<R: KeyResolver, V: JwsVerifier> LinkedVpValidator<R, V> {
     /// [`LinkedVpError::Presentation`] with what [`JwtPresentationValidator::validate`]
     /// reports; a key of another DID is a [`ValidationError::HolderMismatch`] there.
     #[deprecated(
+        since = "0.6.0",
         note = "the VCDM 1.1 JWT profile is deprecated: use `validate_v2`, or `validate_any` to accept either form"
     )]
     pub async fn validate(

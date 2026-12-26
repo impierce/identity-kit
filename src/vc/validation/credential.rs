@@ -149,6 +149,7 @@ impl<R: KeyResolver, V: JwsVerifier> JwtCredentialValidator<R, V> {
     /// The first [`ValidationError`] found, in the order the [module documentation](super)
     /// lists the checks.
     #[deprecated(
+        since = "0.6.0",
         note = "the VCDM 1.1 JWT profile is deprecated: use `validate_v2` or `sd_jwt_vc`; domain linkage keeps it through `DomainLinkageValidator`"
     )]
     pub async fn validate(
@@ -282,6 +283,7 @@ impl<R: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for JwtCredentia
 /// or [`ValidationError::Credential`] when the token does not decode to a credential, and
 /// [`ValidationError::SdJwtPayload`] when it is the issuer-signed JWT of an SD-JWT.
 #[deprecated(
+    since = "0.6.0",
     note = "the VCDM 1.1 JWT profile is deprecated: use `decode_credential_v2` or `sd_jwt_vc`"
 )]
 pub fn decode_credential(jwt: &Jwt) -> Result<DecodedCredential, ValidationError> {
